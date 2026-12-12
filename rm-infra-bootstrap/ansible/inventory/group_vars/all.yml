@@ -1,0 +1,38 @@
+---
+lab_domain: "lab.rm.se"
+apt_cacher_proxy: "http://192.168.77.61:3142"
+
+# Virtual IPs & Core Endpoints
+vip_k8s_api: "192.168.77.232"
+vip_ingress: "192.168.77.235"
+core_dns_ip: "192.168.77.236"
+openbao_ip: "192.168.77.236"
+nora_ip: "192.168.77.237"
+gitea_ip: "192.168.77.238"
+obs_ip: "192.168.77.239"
+legacy_dns_ip: "192.168.77.7"
+
+# Service FQDNs
+openbao_fqdn: "vault.lab.rm.se"
+nora_fqdn: "nora.lab.rm.se"
+gitea_fqdn: "git.lab.rm.se"
+grafana_fqdn: "grafana.lab.rm.se"
+victoria_metrics_fqdn: "vm.lab.rm.se"
+victoria_logs_fqdn: "vlogs.lab.rm.se"
+argocd_fqdn: "argocd.lab.rm.se"
+keycloak_fqdn: "auth.lab.rm.se"
+hubble_fqdn: "hubble.lab.rm.se"
+s3_fqdn: "s3.lab.rm.se"
+
+# Pinned Software Versions (Nov 2026)
+openbao_version: "2.7.3"
+coredns_version: "1.12.0"
+nora_version: "1.4.7"
+gitea_version: "28.4.0"
+victoriametrics_version: "v1.157.0"
+victorialogs_version: "v1.54.0"
+vector_version: "0.62.0"
+alertmanager_version: "0.28.1"
+kubernetes_minor_version: "1.37"
+kubernetes_deb_version: "v1.37"
+cilium_version: "1.20.5"

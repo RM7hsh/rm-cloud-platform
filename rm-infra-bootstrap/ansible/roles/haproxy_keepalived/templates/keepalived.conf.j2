@@ -1,0 +1,35 @@
+global_defs {
+    router_id {{ inventory_hostname }}
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/killall -0 haproxy"
+    interval 2
+    weight 20
+    fall 2
+    rise 2
+}
+
+vrrp_instance VI_RM_CLOUD {
+    state {{ keepalived_state }}
+    interface {{ ansible_default_ipv4.interface }}
+    virtual_router_id 77
+    priority {{ keepalived_priority }}
+    advert_int 1
+
+    authentication {
+        auth_type PASS
+        auth_pass RmCloud77
+    }
+
+    virtual_ipaddress {
+        {{ vip_k8s_api }}/24
+        {{ vip_ingress }}/24
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}

@@ -1,0 +1,102 @@
+---
+- name: Create gitea system user and group
+  ansible.builtin.user:
+    name: git
+    system: true
+    shell: /bin/bash
+    home: /var/lib/gitea
+    create_home: true
+
+- name: Install PostgreSQL and git for Gitea backend
+  ansible.builtin.apt:
+    name:
+      - git
+      - postgresql
+      - python3-psycopg2
+    state: present
+    lock_timeout: 120
+
+- name: Ensure PostgreSQL is running
+  ansible.builtin.systemd:
+    name: postgresql
+    state: started
+    enabled: true
+
+- name: Create Gitea PostgreSQL database and user
+  become_user: postgres
+  ansible.builtin.shell: |
+    psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='gitea'" | grep -q 1 || \
+      psql -c "CREATE USER gitea WITH PASSWORD '{{ gitea_db_password | default('GiteaDbPass2026!') }}';"
+    psql -tAc "SELECT 1 FROM pg_database WHERE datname='gitea'" | grep -q 1 || \
+      psql -c "CREATE DATABASE gitea OWNER gitea ENCODING 'UTF8';"
+  register: gitea_pg_init
+  changed_when: "'CREATE' in gitea_pg_init.stdout"
+
+- name: Create Gitea directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/etc/gitea", owner: "root", group: "git", mode: "0770" }
+    - { path: "/var/lib/gitea", owner: "git", group: "git", mode: "0750" }
+    - { path: "/var/lib/gitea/custom", owner: "git", group: "git", mode: "0750" }
+    - { path: "/var/lib/gitea/data", owner: "git", group: "git", mode: "0750" }
+    - { path: "/var/lib/gitea/log", owner: "git", group: "git", mode: "0750" }
+
+- name: Check if Gitea binary v{{ gitea_version }} is installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/gitea
+  register: gitea_bin
+
+- name: Download Gitea v{{ gitea_version }}
+  ansible.builtin.get_url:
+    url: "https://dl.gitea.com/gitea/{{ gitea_version }}/gitea-{{ gitea_version }}-linux-amd64"
+    dest: /usr/local/bin/gitea
+    owner: root
+    group: root
+    mode: "0755"
+  when: not gitea_bin.stat.exists
+
+- name: Deploy Gitea app.ini configuration
+  ansible.builtin.template:
+    src: app.ini.j2
+    dest: /etc/gitea/app.ini
+    owner: root
+    group: git
+    mode: "0660"
+  notify: Restart gitea
+
+- name: Deploy Gitea systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/gitea.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Gitea (Git with a cup of tea)
+      After=syslog.target network.target postgresql.service
+
+      [Service]
+      RestartSec=2s
+      Type=simple
+      User=git
+      Group=git
+      WorkingDirectory=/var/lib/gitea/
+      ExecStart=/usr/local/bin/gitea web --config /etc/gitea/app.ini
+      Restart=always
+      Environment=USER=git HOME=/var/lib/gitea GITEA_WORK_DIR=/var/lib/gitea
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart gitea
+
+- name: Ensure Gitea is started and enabled
+  ansible.builtin.systemd:
+    name: gitea
+    state: started
+    enabled: true
+    daemon_reload: true

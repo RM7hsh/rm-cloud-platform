@@ -1,0 +1,81 @@
+# Managed by Ansible (rm-infra-bootstrap)
+# Cleaned legacy Unbound zone for college lab; delegates *.lab.rm.se to CoreDNS ({{ core_dns_ip }}).
+server:
+    local-zone: "rm.se." transparent
+    local-zone: "7.168.192.in-addr.arpa." static
+    local-zone: "20.168.192.in-addr.arpa." static
+    local-zone: "77.168.192.in-addr.arpa." static
+    local-zone: "234.168.192.in-addr.arpa." static
+
+    # Allow unsigned/private delegation for lab.rm.se
+    domain-insecure: "{{ lab_domain }}."
+
+    # === Proxmox Hypervisors (192.168.7.0/24) ===
+    local-data: "server3.rm.se.             IN A 192.168.7.3"
+    local-data: "server4.rm.se.             IN A 192.168.7.4"
+    local-data: "server5.rm.se.             IN A 192.168.7.5"
+    local-data: "server6.rm.se.             IN A 192.168.7.6"
+    local-data: "3.7.168.192.in-addr.arpa.  IN PTR server3.rm.se."
+    local-data: "4.7.168.192.in-addr.arpa.  IN PTR server4.rm.se."
+    local-data: "5.7.168.192.in-addr.arpa.  IN PTR server5.rm.se."
+    local-data: "6.7.168.192.in-addr.arpa.  IN PTR server6.rm.se."
+
+    # === Cisco CIMC / BMC (192.168.20.0/24) ===
+    local-data: "cimc2.rm.se.               IN A 192.168.20.22"
+    local-data: "cimc3.rm.se.               IN A 192.168.20.23"
+    local-data: "cimc4.rm.se.               IN A 192.168.20.24"
+    local-data: "cimc5.rm.se.               IN A 192.168.20.25"
+    local-data: "cimc6.rm.se.               IN A 192.168.20.26"
+    local-data: "22.20.168.192.in-addr.arpa. IN PTR cimc2.rm.se."
+    local-data: "23.20.168.192.in-addr.arpa. IN PTR cimc3.rm.se."
+    local-data: "24.20.168.192.in-addr.arpa. IN PTR cimc4.rm.se."
+    local-data: "25.20.168.192.in-addr.arpa. IN PTR cimc5.rm.se."
+    local-data: "26.20.168.192.in-addr.arpa. IN PTR cimc6.rm.se."
+
+    # === Active Infrastructure & Hardware (192.168.77.0/24) ===
+    local-data: "gateway.rm.se.             IN A 192.168.77.1"
+    local-data: "dns.rm.se.                 IN A 192.168.77.7"
+    local-data: "ntp.rm.se.                 IN A 192.168.77.7"
+    local-data: "dns2.rm.se.                IN A 192.168.77.9"
+    local-data: "switch.rm.se.              IN A 192.168.77.10"
+    local-data: "bmc1.rm.se.                IN A 192.168.77.11"
+    local-data: "bmc2.rm.se.                IN A 192.168.77.12"
+    local-data: "bmc3.rm.se.                IN A 192.168.77.13"
+    local-data: "iserver1.rm.se.            IN A 192.168.77.21"
+    local-data: "iserver2.rm.se.            IN A 192.168.77.22"
+    local-data: "iserver3.rm.se.            IN A 192.168.77.23"
+    local-data: "iserver4.rm.se.            IN A 192.168.77.24"
+    local-data: "iserver5.rm.se.            IN A 192.168.77.25"
+    local-data: "sip1.rm.se.                IN A 192.168.77.51"
+    local-data: "sip2.rm.se.                IN A 192.168.77.52"
+    local-data: "sip.rm.se.                 IN A 192.168.77.55"
+    local-data: "camera.rm.se.              IN A 192.168.77.56"
+    local-data: "repo.rm.se.                IN A 192.168.77.61"
+    local-data: "tw-master-01.rm.se.        IN A 192.168.77.121"
+    local-data: "tw-compute-01.rm.se.       IN A 192.168.77.122"
+    local-data: "tw-compute-02.rm.se.       IN A 192.168.77.123"
+
+    local-data: "1.77.168.192.in-addr.arpa.   IN PTR gateway.rm.se."
+    local-data: "7.77.168.192.in-addr.arpa.   IN PTR dns.rm.se."
+    local-data: "9.77.168.192.in-addr.arpa.   IN PTR dns2.rm.se."
+    local-data: "10.77.168.192.in-addr.arpa.  IN PTR switch.rm.se."
+    local-data: "11.77.168.192.in-addr.arpa.  IN PTR bmc1.rm.se."
+    local-data: "12.77.168.192.in-addr.arpa.  IN PTR bmc2.rm.se."
+    local-data: "13.77.168.192.in-addr.arpa.  IN PTR bmc3.rm.se."
+    local-data: "21.77.168.192.in-addr.arpa.  IN PTR iserver1.rm.se."
+    local-data: "22.77.168.192.in-addr.arpa.  IN PTR iserver2.rm.se."
+    local-data: "23.77.168.192.in-addr.arpa.  IN PTR iserver3.rm.se."
+    local-data: "51.77.168.192.in-addr.arpa.  IN PTR sip1.rm.se."
+    local-data: "52.77.168.192.in-addr.arpa.  IN PTR sip2.rm.se."
+    local-data: "55.77.168.192.in-addr.arpa.  IN PTR sip.rm.se."
+    local-data: "56.77.168.192.in-addr.arpa.  IN PTR camera.rm.se."
+    local-data: "61.77.168.192.in-addr.arpa.  IN PTR repo.rm.se."
+
+    # === Mesh Router (192.168.234.0/24) ===
+    local-data: "mesh.rm.se.                IN A 192.168.234.77"
+    local-data: "77.234.168.192.in-addr.arpa. IN PTR mesh.rm.se."
+
+# Delegate *.lab.rm.se dynamically to CoreDNS on core-01
+forward-zone:
+    name: "{{ lab_domain }}."
+    forward-addr: {{ core_dns_ip }}

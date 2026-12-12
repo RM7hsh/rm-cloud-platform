@@ -1,0 +1,98 @@
+services:
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:{{ victoriametrics_version }}
+    container_name: victoriametrics
+    restart: unless-stopped
+    ports:
+      - "8428:8428"
+    volumes:
+      - /opt/observability/vm-data:/victoria-metrics-data
+    command:
+      - "--storageDataPath=/victoria-metrics-data"
+      - "--retentionPeriod=90d"
+      - "--httpListenAddr=:8428"
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:{{ victorialogs_version }}
+    container_name: victorialogs
+    restart: unless-stopped
+    ports:
+      - "9428:9428"
+    volumes:
+      - /opt/observability/vlogs-data:/victoria-logs-data
+    command:
+      - "--storageDataPath=/victoria-logs-data"
+      - "--retentionPeriod=30d"
+      - "--httpListenAddr=:9428"
+
+  vmagent:
+    image: victoriametrics/vmagent:{{ victoriametrics_version }}
+    container_name: vmagent
+    restart: unless-stopped
+    ports:
+      - "8429:8429"
+    volumes:
+      - /opt/observability/vmagent.yml:/etc/vmagent/vmagent.yml:ro
+    command:
+      - "--promscrape.config=/etc/vmagent/vmagent.yml"
+      - "--remoteWrite.url=http://victoriametrics:8428/api/v1/write"
+    depends_on:
+      - victoriametrics
+
+  vmalert:
+    image: victoriametrics/vmalert:{{ victoriametrics_version }}
+    container_name: vmalert
+    restart: unless-stopped
+    ports:
+      - "8880:8880"
+    volumes:
+      - /opt/observability/rules:/etc/vmalert/rules:ro
+    command:
+      - "--datasource.url=http://victoriametrics:8428"
+      - "--remoteRead.url=http://victoriametrics:8428"
+      - "--remoteWrite.url=http://victoriametrics:8428"
+      - "--notifier.url=http://alertmanager:9093"
+      - "--rule=/etc/vmalert/rules/*.yml"
+    depends_on:
+      - victoriametrics
+      - alertmanager
+
+  alertmanager:
+    image: prom/alertmanager:v{{ alertmanager_version }}
+    container_name: alertmanager
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    volumes:
+      - /opt/observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SERVER_ROOT_URL: "https://{{ grafana_fqdn }}"
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "{{ grafana_admin_password | default('RmCloudGrafana2026!') }}"
+      GF_INSTALL_PLUGINS: "victoriametrics-logs-datasource"
+{% if grafana_oidc_secret is defined and grafana_oidc_secret | length > 0 %}
+      GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+      GF_AUTH_GENERIC_OAUTH_NAME: "Keycloak"
+      GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_ID: "grafana"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: "{{ grafana_oidc_secret }}"
+      GF_AUTH_GENERIC_OAUTH_SCOPES: "openid profile email roles groups"
+      GF_AUTH_GENERIC_OAUTH_AUTH_URL: "https://{{ keycloak_fqdn }}/realms/rm-cloud/protocol/openid-connect/auth"
+      GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "https://{{ keycloak_fqdn }}/realms/rm-cloud/protocol/openid-connect/token"
+      GF_AUTH_GENERIC_OAUTH_API_URL: "https://{{ keycloak_fqdn }}/realms/rm-cloud/protocol/openid-connect/userinfo"
+      GF_AUTH_GENERIC_OAUTH_TLS_SKIP_VERIFY_INSECURE: "true"
+      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*], 'platform-admins') && 'Admin' || 'Viewer'"
+{% endif %}
+    volumes:
+      - /opt/observability/grafana-data:/var/lib/grafana
+      - /opt/observability/grafana-provisioning:/etc/grafana/provisioning
+    depends_on:
+      - victoriametrics
+      - victorialogs

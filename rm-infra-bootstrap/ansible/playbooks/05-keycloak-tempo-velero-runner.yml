@@ -1,0 +1,399 @@
+---
+- name: Configure OpenBao K8s Auth, Rook-Ceph S3 User, Keycloak, Tempo, Velero, Gitea Runner & Routes
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ playbook_dir }}/../../../secrets/kubeconfig"
+    k8s_platform_dir: "{{ playbook_dir }}/../../../rm-k8s-platform"
+    root_dir: "{{ playbook_dir }}/../../.."
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  tasks:
+    - name: Wait for Rook-Ceph CephCluster Ready and StorageClass rook-ceph-block
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl -n rook-ceph wait --for=jsonpath='{.status.phase}'=Ready cephcluster/rook-ceph --timeout=420s
+        kubectl get storageclass rook-ceph-block
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Configure OpenBao Kubernetes Auth backend & cert-manager ClusterIssuer
+      ansible.builtin.shell: |
+        set -euo pipefail
+        BAO_ADDR="http://192.168.77.236:8200"
+        BAO_TOKEN=$(jq -r '.root_token' "{{ root_dir }}/secrets/openbao_init.json")
+        export BAO_ADDR BAO_TOKEN
+
+        # Create long-lived reviewer token secret for OpenBao TokenReview
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: v1
+        kind: ServiceAccount
+        metadata:
+          name: openbao-auth-reviewer
+          namespace: kube-system
+        ---
+        apiVersion: rbac.authorization.k8s.io/v1
+        kind: ClusterRoleBinding
+        metadata:
+          name: openbao-auth-reviewer-binding
+        roleRef:
+          apiGroup: rbac.authorization.k8s.io
+          kind: ClusterRole
+          name: system:auth-delegator
+        subjects:
+          - kind: ServiceAccount
+            name: openbao-auth-reviewer
+            namespace: kube-system
+        ---
+        apiVersion: v1
+        kind: Secret
+        metadata:
+          name: openbao-auth-reviewer-token
+          namespace: kube-system
+          annotations:
+            kubernetes.io/service-account.name: openbao-auth-reviewer
+        type: kubernetes.io/service-account-token
+        EOF
+
+        sleep 3
+        REVIEWER_JWT=$(kubectl get secret openbao-auth-reviewer-token -n kube-system -o jsonpath='{.data.token}' | base64 -d)
+        K8S_CA=$(kubectl config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d)
+
+        bao write auth/kubernetes/config \
+          token_reviewer_jwt="${REVIEWER_JWT}" \
+          kubernetes_host="https://192.168.77.232:6443" \
+          kubernetes_ca_cert="${K8S_CA}"
+
+        bao write auth/kubernetes/role/cert-manager \
+          bound_service_account_names=cert-manager \
+          bound_service_account_namespaces=cert-manager \
+          policies=pki-issuer \
+          ttl=24h
+
+        bao write auth/kubernetes/role/external-secrets \
+          bound_service_account_names="*" \
+          bound_service_account_namespaces="telemetry,identity,argocd,velero" \
+          policies=pki-issuer \
+          ttl=24h
+
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/cert-manager/openbao-clusterissuer.yaml"
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/cert-manager/gateway-wildcard-cert.yaml"
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Create CephObjectStoreUser for S3 (Velero, Tempo, CNPG) and wait for secret
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: ceph.rook.io/v1
+        kind: CephObjectStoreUser
+        metadata:
+          name: rm-s3-admin
+          namespace: rook-ceph
+        spec:
+          store: rm-objectstore
+          displayName: "RM Cloud Platform S3 Admin"
+        EOF
+        for i in $(seq 1 30); do
+          if kubectl -n rook-ceph get secret rook-ceph-object-user-rm-objectstore-rm-s3-admin >/dev/null 2>&1; then
+            break
+          fi
+          sleep 5
+        done
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Deploy OpenTelemetry Collector and Grafana Tempo
+      ansible.builtin.shell: |
+        set -euo pipefail
+        helm upgrade --install tempo grafana/tempo \
+          --namespace observability \
+          --set tempo.metricsGenerator.enabled=false \
+          --wait --timeout 10m
+        helm upgrade --install otel-collector open-telemetry/opentelemetry-collector \
+          --namespace observability \
+          --set mode=deployment \
+          --set image.repository=otel/opentelemetry-collector-contrib \
+          --wait --timeout 10m
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Deploy Keycloak 26.8.2 (OIDC IdP) into identity namespace
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl create namespace identity --dry-run=client -o yaml | kubectl apply -f -
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: keycloak
+          namespace: identity
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app: keycloak
+          template:
+            metadata:
+              labels:
+                app: keycloak
+            spec:
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              containers:
+                - name: keycloak
+                  image: quay.io/keycloak/keycloak:26.8.2
+                  args: ["start-dev", "--http-port=8080", "--proxy-headers=xforwarded"]
+                  env:
+                    - name: KC_BOOTSTRAP_ADMIN_USERNAME
+                      value: "admin"
+                    - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+                      value: "RmCloudKeycloak2026!"
+                    - name: KC_HOSTNAME
+                      value: "https://auth.lab.rm.se"
+                  ports:
+                    - containerPort: 8080
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    capabilities:
+                      drop: ["ALL"]
+                  resources:
+                    requests:
+                      cpu: 200m
+                      memory: 512Mi
+                    limits:
+                      cpu: 1000m
+                      memory: 1536Mi
+        ---
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: keycloak
+          namespace: identity
+        spec:
+          ports:
+            - port: 8080
+              targetPort: 8080
+          selector:
+            app: keycloak
+        ---
+        apiVersion: gateway.networking.k8s.io/v1
+        kind: HTTPRoute
+        metadata:
+          name: keycloak
+          namespace: identity
+        spec:
+          parentRefs:
+            - name: rm-gateway
+              namespace: gateway-system
+          hostnames:
+            - "auth.lab.rm.se"
+          rules:
+            - matches:
+                - path:
+                    type: PathPrefix
+                    value: /
+              backendRefs:
+                - name: keycloak
+                  port: 8080
+        EOF
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Expose ArgoCD and Hubble UI via Cilium Gateway HTTPRoutes
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: gateway.networking.k8s.io/v1
+        kind: HTTPRoute
+        metadata:
+          name: argocd
+          namespace: argocd
+        spec:
+          parentRefs:
+            - name: rm-gateway
+              namespace: gateway-system
+          hostnames:
+            - "argocd.lab.rm.se"
+          rules:
+            - matches:
+                - path:
+                    type: PathPrefix
+                    value: /
+              backendRefs:
+                - name: argocd-server
+                  port: 80
+        ---
+        apiVersion: gateway.networking.k8s.io/v1
+        kind: HTTPRoute
+        metadata:
+          name: hubble-ui
+          namespace: kube-system
+        spec:
+          parentRefs:
+            - name: rm-gateway
+              namespace: gateway-system
+          hostnames:
+            - "hubble.lab.rm.se"
+          rules:
+            - matches:
+                - path:
+                    type: PathPrefix
+                    value: /
+              backendRefs:
+                - name: hubble-ui
+                  port: 80
+        EOF
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Create S3 credentials in telemetry namespace & apply Kyverno/CNPG/Valkey/VMAgent
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl create namespace telemetry --dry-run=client -o yaml | kubectl apply -f -
+        ACCESS_KEY=$(kubectl -n rook-ceph get secret rook-ceph-object-user-rm-objectstore-rm-s3-admin -o jsonpath='{.data.AccessKey}' | base64 -d)
+        SECRET_KEY=$(kubectl -n rook-ceph get secret rook-ceph-object-user-rm-objectstore-rm-s3-admin -o jsonpath='{.data.SecretKey}' | base64 -d)
+        kubectl -n telemetry create secret generic ceph-s3-creds \
+          --from-literal=ACCESS_KEY_ID="${ACCESS_KEY}" \
+          --from-literal=SECRET_ACCESS_KEY="${SECRET_KEY}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/kyverno-policies/security-policies.yaml"
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/cnpg/telemetry-pg-cluster.yaml"
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/observability-k8s/vmagent-k8s.yaml"
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Deploy Velero v1.19 (manual DR mode - no scheduled backups) with Rook-Ceph S3 credentials
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl create namespace velero --dry-run=client -o yaml | kubectl apply -f -
+        ACCESS_KEY=$(kubectl -n rook-ceph get secret rook-ceph-object-user-rm-objectstore-rm-s3-admin -o jsonpath='{.data.AccessKey}' | base64 -d)
+        SECRET_KEY=$(kubectl -n rook-ceph get secret rook-ceph-object-user-rm-objectstore-rm-s3-admin -o jsonpath='{.data.SecretKey}' | base64 -d)
+        cat <<EOF > /tmp/velero-s3-creds
+        [default]
+        aws_access_key_id=${ACCESS_KEY}
+        aws_secret_access_key=${SECRET_KEY}
+        EOF
+        kubectl -n velero create secret generic cloud-credentials --from-file=cloud=/tmp/velero-s3-creds --dry-run=client -o yaml | kubectl apply -f -
+        rm -f /tmp/velero-s3-creds
+
+        python3 - "${ACCESS_KEY}" "${SECRET_KEY}" <<'PY'
+        import sys, hmac, hashlib, datetime, urllib.request, urllib.error
+        ak, sk = sys.argv[1], sys.argv[2]
+        host = "192.168.77.191"
+        for bucket in ("velero-backups", "cnpg-backups"):
+            now = datetime.datetime.now(datetime.timezone.utc)
+            amzdate = now.strftime("%Y%m%dT%H%M%SZ")
+            datestamp = now.strftime("%Y%m%d")
+            payload_hash = hashlib.sha256(b"").hexdigest()
+            canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amzdate}\n"
+            signed_headers = "host;x-amz-content-sha256;x-amz-date"
+            canonical_req = f"PUT\n/{bucket}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+            scope = f"{datestamp}/us-east-1/s3/aws4_request"
+            sts = f"AWS4-HMAC-SHA256\n{amzdate}\n{scope}\n{hashlib.sha256(canonical_req.encode()).hexdigest()}"
+            def sign(key, msg): return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+            k_date = sign(("AWS4" + sk).encode(), datestamp)
+            k_region = sign(k_date, "us-east-1")
+            k_svc = sign(k_region, "s3")
+            k_sig = sign(k_svc, "aws4_request")
+            sig = hmac.new(k_sig, sts.encode(), hashlib.sha256).hexdigest()
+            auth = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+            req = urllib.request.Request(f"http://{host}/{bucket}", method="PUT", headers={
+                "Host": host, "x-amz-date": amzdate, "x-amz-content-sha256": payload_hash, "Authorization": auth
+            })
+            try:
+                urllib.request.urlopen(req, timeout=10).read()
+            except urllib.error.HTTPError as e:
+                if e.code not in (200, 409):
+                    raise
+        PY
+
+        if [ "$(helm status velero -n velero -o json 2>/dev/null | jq -r '.info.status // empty')" = "failed" ]; then
+          helm uninstall velero -n velero --wait || true
+        fi
+
+        helm upgrade --install velero vmware-tanzu/velero \
+          --namespace velero \
+          --set snapshotsEnabled=false \
+          --set configuration.backupStorageLocation[0].name=default \
+          --set configuration.backupStorageLocation[0].provider=aws \
+          --set configuration.backupStorageLocation[0].bucket=velero-backups \
+          --set configuration.backupStorageLocation[0].config.region=us-east-1 \
+          --set configuration.backupStorageLocation[0].config.s3ForcePathStyle="true" \
+          --set configuration.backupStorageLocation[0].config.s3Url="http://rook-ceph-rgw-rm-objectstore.rook-ceph.svc:80" \
+          --set credentials.useSecret=true \
+          --set credentials.existingSecret=cloud-credentials \
+          --set resources.requests.cpu=100m \
+          --set resources.requests.memory=128Mi \
+          --set resources.limits.cpu=500m \
+          --set resources.limits.memory=512Mi \
+          --set initContainers[0].name=velero-plugin-for-aws \
+          --set initContainers[0].image=velero/velero-plugin-for-aws:v1.11.0 \
+          --set initContainers[0].volumeMounts[0].mountPath=/target \
+          --set initContainers[0].volumeMounts[0].name=plugins \
+          --wait --timeout 10m
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Register and deploy Gitea Runner (gitea/runner kubernetes:// mode) in cicd namespace
+      ansible.builtin.shell: |
+        set -euo pipefail
+        eval "$(cat {{ root_dir }}/secrets/gitea.env)"
+        RUNNER_TOKEN=$(curl -fsS -X POST -H "Authorization: token ${GITEA_TOKEN}" \
+          "http://192.168.77.238:3000/api/v1/orgs/rm-cloud/actions/runners/registration-token" | jq -r '.token')
+
+        kubectl create namespace cicd --dry-run=client -o yaml | kubectl apply -f -
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: v1
+        kind: ServiceAccount
+        metadata:
+          name: gitea-runner
+          namespace: cicd
+        ---
+        apiVersion: rbac.authorization.k8s.io/v1
+        kind: Role
+        metadata:
+          name: gitea-runner-role
+          namespace: cicd
+        rules:
+          - apiGroups: [""]
+            resources: ["pods", "pods/exec", "pods/log", "secrets", "configmaps", "persistentvolumeclaims"]
+            verbs: ["*"]
+        ---
+        apiVersion: rbac.authorization.k8s.io/v1
+        kind: RoleBinding
+        metadata:
+          name: gitea-runner-binding
+          namespace: cicd
+        roleRef:
+          apiGroup: rbac.authorization.k8s.io
+          kind: Role
+          name: gitea-runner-role
+        subjects:
+          - kind: ServiceAccount
+            name: gitea-runner
+            namespace: cicd
+        EOF
+        kubectl -n cicd create secret generic gitea-runner-secret \
+          --from-literal=token="${RUNNER_TOKEN}" --dry-run=client -o yaml | kubectl apply -f -
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/gitea-runner/runner-deployment.yaml"
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true

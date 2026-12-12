@@ -1,0 +1,43 @@
+---
+- name: Apply baseline configuration to all new platform VMs
+  hosts: edge_lb:core_infra:nora_cache:gitea_server:observability:k8s_cluster
+  become: true
+  roles:
+    - common
+
+- name: Deploy CoreDNS + etcd and OpenBao v2.7.3 on core-01
+  hosts: core_infra
+  become: true
+  roles:
+    - coredns
+    - openbao
+
+- name: Deploy NORA v1.4.7 Pull-Through Proxy Cache on nora-01
+  hosts: nora_cache
+  become: true
+  roles:
+    - nora
+
+- name: Deploy Gitea v28.4.0 on git-01
+  hosts: gitea_server
+  become: true
+  roles:
+    - gitea
+
+- name: Deploy Observability Core (VictoriaMetrics, VictoriaLogs, vmalert, Alertmanager, Grafana) on obs-01
+  hosts: observability
+  become: true
+  roles:
+    - observability_core
+
+- name: Deploy HAProxy + Keepalived VRRP VIPs on lb-01 and lb-02
+  hosts: edge_lb
+  become: true
+  roles:
+    - haproxy_keepalived
+
+- name: Deploy Vector Log Agent on all Core/Edge VMs (sending to VictoriaLogs on obs-01)
+  hosts: edge_lb:core_infra:nora_cache:gitea_server
+  become: true
+  roles:
+    - vector_agent

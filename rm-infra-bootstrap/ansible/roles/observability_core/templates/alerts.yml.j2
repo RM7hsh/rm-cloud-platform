@@ -1,0 +1,35 @@
+groups:
+  - name: rm_cloud_infrastructure_symptoms
+    rules:
+      - alert: InstanceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Target {{ '{{' }} $labels.instance {{ '}}' }} ({{ '{{' }} $labels.job {{ '}}' }}) is down"
+          description: "Scrape target has been unreachable for more than 1 minute."
+          runbook_url: "https://{{ gitea_fqdn }}/rm-cloud/rm-cloud-platform/src/branch/main/docs/runbooks/instance-down.md"
+
+      - alert: DiskFillingUpFast
+        expr: |
+          predict_linear(node_filesystem_free_bytes{mountpoint="/"}[4h], 86400) < 0
+          and
+          (node_filesystem_free_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) < 0.2
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Root disk on {{ '{{' }} $labels.instance {{ '}}' }} predicted to exhaust within 24h"
+          description: "Free space < 20% and linear trend indicates exhaustion inside 24h."
+          runbook_url: "https://{{ gitea_fqdn }}/rm-cloud/rm-cloud-platform/src/branch/main/docs/runbooks/disk-exhaustion.md"
+
+      - alert: HAProxyBackendDown
+        expr: haproxy_backend_active_servers == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "HAProxy backend {{ '{{' }} $labels.proxy {{ '}}' }} has zero active servers"
+          description: "All servers in backend {{ '{{' }} $labels.proxy {{ '}}' }} failed health checks."
+          runbook_url: "https://{{ gitea_fqdn }}/rm-cloud/rm-cloud-platform/src/branch/main/docs/runbooks/haproxy-backend.md"

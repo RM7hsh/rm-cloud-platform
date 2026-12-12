@@ -1,0 +1,134 @@
+---
+- name: Create coredns system group and user
+  ansible.builtin.user:
+    name: coredns
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+
+- name: Ensure CoreDNS and resolved.conf.d directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/coredns
+    - /etc/systemd/resolved.conf.d
+
+- name: Disable systemd-resolved stub listener on core-01
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/99-no-stub.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Resolve]
+      DNSStubListener=no
+      DNS={{ legacy_dns_ip }}
+  notify: Restart systemd-resolved
+
+- name: Flush handlers to free port 53 immediately
+  ansible.builtin.meta: flush_handlers
+
+- name: Install etcd-server for ExternalDNS integration with CoreDNS
+  ansible.builtin.apt:
+    name: etcd-server
+    state: present
+    lock_timeout: 120
+
+- name: Ensure /var/lib/etcd-coredns directory has etcd ownership
+  ansible.builtin.file:
+    path: /var/lib/etcd-coredns
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0700"
+
+- name: Configure etcd-coredns systemd override to bind 192.168.77.236:2379
+  ansible.builtin.copy:
+    dest: /etc/default/etcd
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      ETCD_NAME="coredns-etcd"
+      ETCD_DATA_DIR="/var/lib/etcd-coredns"
+      ETCD_LISTEN_CLIENT_URLS="http://127.0.0.1:2379,http://{{ core_dns_ip }}:2379"
+      ETCD_ADVERTISE_CLIENT_URLS="http://{{ core_dns_ip }}:2379"
+      ETCD_LISTEN_PEER_URLS="http://127.0.0.1:2380"
+      ETCD_INITIAL_ADVERTISE_PEER_URLS="http://127.0.0.1:2380"
+      ETCD_INITIAL_CLUSTER="coredns-etcd=http://127.0.0.1:2380"
+  notify: Restart etcd
+
+- name: Check if CoreDNS binary is installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/coredns
+  register: coredns_bin
+
+- name: Download CoreDNS binary
+  ansible.builtin.get_url:
+    url: "https://github.com/coredns/coredns/releases/download/v{{ coredns_version }}/coredns_{{ coredns_version }}_linux_amd64.tgz"
+    dest: /tmp/coredns.tgz
+    mode: "0644"
+  when: not coredns_bin.stat.exists
+
+- name: Extract CoreDNS binary
+  ansible.builtin.unarchive:
+    src: /tmp/coredns.tgz
+    dest: /usr/local/bin/
+    remote_src: true
+    mode: "0755"
+  when: not coredns_bin.stat.exists
+
+- name: Allow CoreDNS to bind privileged port 53
+  ansible.builtin.command:
+    cmd: setcap cap_net_bind_service=+ep /usr/local/bin/coredns
+  changed_when: false
+
+- name: Deploy CoreDNS static zone hosts and Corefile
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: "Corefile.j2", dest: "/etc/coredns/Corefile" }
+    - { src: "lab.hosts.j2", dest: "/etc/coredns/lab.hosts" }
+  notify: Restart coredns
+
+- name: Deploy CoreDNS systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/coredns.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=CoreDNS DNS server
+      After=network-online.target etcd.service
+      Wants=network-online.target
+
+      [Service]
+      User=coredns
+      Group=coredns
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      ExecStart=/usr/local/bin/coredns -conf /etc/coredns/Corefile
+      Restart=on-failure
+      RestartSec=3s
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart coredns
+
+- name: Ensure etcd and coredns are enabled and running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop:
+    - etcd
+    - coredns

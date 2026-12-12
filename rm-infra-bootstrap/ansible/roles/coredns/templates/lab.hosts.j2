@@ -1,0 +1,18 @@
+# Static platform DNS records for {{ lab_domain }} (ExternalDNS writes dynamic K8s records to etcd)
+192.168.77.231 mgmt-01.{{ lab_domain }}
+{{ vip_k8s_api }} k8s-api.{{ lab_domain }}
+192.168.77.233 lb-01.{{ lab_domain }}
+192.168.77.234 lb-02.{{ lab_domain }}
+{{ vip_ingress }} ingress.{{ lab_domain }}
+{{ vip_ingress }} {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }}
+{{ openbao_ip }} core-01.{{ lab_domain }} dns.{{ lab_domain }}
+{{ nora_ip }} nora-01.{{ lab_domain }}
+{{ gitea_ip }} git-01.{{ lab_domain }}
+{{ obs_ip }} obs-01.{{ lab_domain }}
+192.168.77.241 k8s-cp-01.{{ lab_domain }}
+192.168.77.242 k8s-cp-02.{{ lab_domain }}
+192.168.77.243 k8s-cp-03.{{ lab_domain }}
+192.168.77.245 k8s-w-01.{{ lab_domain }}
+192.168.77.246 k8s-w-02.{{ lab_domain }}
+192.168.77.247 k8s-w-03.{{ lab_domain }}
+{{ vip_ingress }} {{ argocd_fqdn }} {{ keycloak_fqdn }} {{ hubble_fqdn }} {{ s3_fqdn }} api.{{ lab_domain }} tempo.{{ lab_domain }}

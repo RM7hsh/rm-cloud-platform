@@ -1,0 +1,16 @@
+---
+- name: Restart systemd-resolved
+  ansible.builtin.systemd:
+    name: systemd-resolved
+    state: restarted
+
+- name: Restart etcd
+  ansible.builtin.systemd:
+    name: etcd
+    state: restarted
+
+- name: Restart coredns
+  ansible.builtin.systemd:
+    name: coredns
+    state: restarted
+    daemon_reload: true

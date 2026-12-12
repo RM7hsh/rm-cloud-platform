@@ -1,0 +1,353 @@
+---
+- name: Update HAProxy /readyz healthcheck on edge_lb before cluster operations
+  hosts: edge_lb
+  become: true
+  tasks:
+    - name: Deploy HAProxy configuration with /readyz API healthchecks
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/haproxy_keepalived/templates/haproxy.cfg.j2"
+        dest: /etc/haproxy/haproxy.cfg
+        owner: root
+        group: root
+        mode: "0644"
+        validate: /usr/sbin/haproxy -c -f %s
+      notify: Reload haproxy
+  handlers:
+    - name: Reload haproxy
+      ansible.builtin.systemd:
+        name: haproxy
+        state: reloaded
+
+- name: Configure Keycloak OIDC Realm & Clients, ArgoCD/Gitea/Grafana SSO, and Tempo Route
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ playbook_dir }}/../../../secrets/kubeconfig"
+    k8s_platform_dir: "{{ playbook_dir }}/../../../rm-k8s-platform"
+    root_dir: "{{ playbook_dir }}/../../.."
+    oidc_secrets_file: "{{ playbook_dir }}/../../../secrets/oidc.env"
+    keycloak_admin_user: "admin"
+    keycloak_admin_pass: "RmCloudKeycloak2026!"
+    realm_name: "rm-cloud"
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  tasks:
+    - name: Apply Tempo HTTPRoute and wait for wildcard TLS certificate
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/observability-k8s/tempo-httproute.yaml"
+        kubectl -n gateway-system wait --for=condition=Ready certificate/wildcard-lab-rm-se-tls --timeout=180s
+        kubectl -n identity rollout status deployment/keycloak --timeout=300s
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Ensure deterministic OIDC client secrets exist in secrets/oidc.env
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ ! -f "{{ oidc_secrets_file }}" ]; then
+          cat <<EOF > "{{ oidc_secrets_file }}"
+        ARGOCD_OIDC_SECRET=$(openssl rand -hex 24)
+        GRAFANA_OIDC_SECRET=$(openssl rand -hex 24)
+        GITEA_OIDC_SECRET=$(openssl rand -hex 24)
+        SRE_USER=rm-sre
+        SRE_PASSWORD=RmCloudSre2026!
+        EOF
+          chmod 600 "{{ oidc_secrets_file }}"
+          echo "CREATED"
+        fi
+      args:
+        executable: /bin/bash
+      register: oidc_secret_gen
+      no_log: true
+      changed_when: "'CREATED' in oidc_secret_gen.stdout"
+
+    - name: Provision Keycloak realm rm-cloud, groups, SRE user, and OIDC clients via Admin REST API
+      ansible.builtin.shell: |
+        set -euo pipefail
+        eval "$(cat '{{ oidc_secrets_file }}')"
+
+        kubectl -n identity port-forward svc/keycloak 18080:8080 >/tmp/kc-pf.log 2>&1 &
+        PF_PID=$!
+        trap 'kill ${PF_PID} >/dev/null 2>&1 || true' EXIT
+
+        for i in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:18080/realms/master/.well-known/openid-configuration >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+
+        KC_URL="http://127.0.0.1:18080"
+        TOKEN=$(curl -fsS -X POST "${KC_URL}/realms/master/protocol/openid-connect/token" \
+          -d "client_id=admin-cli" \
+          -d "username={{ keycloak_admin_user }}" \
+          -d "password={{ keycloak_admin_pass }}" \
+          -d "grant_type=password" | jq -r '.access_token')
+
+        AUTH="Authorization: Bearer ${TOKEN}"
+
+        # Create realm if missing
+        if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}" >/dev/null 2>&1; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d '{"realm":"{{ realm_name }}","enabled":true,"displayName":"RM Cloud Platform"}' \
+            "${KC_URL}/admin/realms"
+        fi
+
+        # Create groups
+        for grp in platform-admins sre-readonly; do
+          GRP_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=${grp}" | jq -r ".[] | select(.name==\"${grp}\") | .id")
+          if [ -z "${GRP_ID}" ]; then
+            curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"name\":\"${grp}\"}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/groups"
+          fi
+        done
+
+        # Create SRE admin user & assign platform-admins group
+        USER_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${SRE_USER}" | jq -r ".[0].id // empty")
+        if [ -z "${USER_ID}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d "{\"username\":\"${SRE_USER}\",\"enabled\":true,\"email\":\"sre@lab.rm.se\",\"emailVerified\":true,\"firstName\":\"RM\",\"lastName\":\"SRE\"}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/users"
+          USER_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${SRE_USER}" | jq -r ".[0].id")
+          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+            -d "{\"type\":\"password\",\"value\":\"${SRE_PASSWORD}\",\"temporary\":false}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/users/${USER_ID}/reset-password"
+        fi
+        ADMIN_GRP_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=platform-admins" | jq -r '.[] | select(.name=="platform-admins") | .id')
+        curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users/${USER_ID}/groups/${ADMIN_GRP_ID}"
+
+        ensure_client() {
+          local cid="$1"
+          local csecret="$2"
+          local redirect="$3"
+          local existing
+          existing=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients?clientId=${cid}" | jq -r '.[0].id // empty')
+          local payload
+          payload=$(jq -n --arg cid "$cid" --arg sec "$csecret" --arg red "$redirect" '{
+            clientId: $cid,
+            enabled: true,
+            clientAuthenticatorType: "client-secret",
+            secret: $sec,
+            standardFlowEnabled: true,
+            directAccessGrantsEnabled: true,
+            redirectUris: [$red, "https://*.lab.rm.se/*"],
+            webOrigins: ["+"],
+            protocol: "openid-connect",
+            fullScopeAllowed: true
+          }')
+          if [ -z "${existing}" ]; then
+            curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/clients"
+            existing=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients?clientId=${cid}" | jq -r '.[0].id')
+          else
+            curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}"
+          fi
+          # Ensure groups claim mapper exists
+          if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models" | jq -e '.[] | select(.name=="groups")' >/dev/null 2>&1; then
+            curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d '{
+                "name":"groups",
+                "protocol":"openid-connect",
+                "protocolMapper":"oidc-group-membership-mapper",
+                "config":{
+                  "full.path":"false",
+                  "id.token.claim":"true",
+                  "access.token.claim":"true",
+                  "claim.name":"groups",
+                  "userinfo.token.claim":"true"
+                }
+              }' \
+              "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models"
+          fi
+        }
+
+        ensure_client "argocd"  "${ARGOCD_OIDC_SECRET}"  "https://argocd.lab.rm.se/auth/callback"
+        ensure_client "grafana" "${GRAFANA_OIDC_SECRET}" "https://grafana.lab.rm.se/login/generic_oauth"
+        ensure_client "gitea"   "${GITEA_OIDC_SECRET}"   "https://git.lab.rm.se/user/oauth2/Keycloak/callback"
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Wire ArgoCD TLS certs, OIDC Root CA, and Keycloak Client Secret
+      ansible.builtin.shell: |
+        set -euo pipefail
+        eval "$(cat '{{ oidc_secrets_file }}')"
+        ROOT_CA_FILE="{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt"
+
+        kubectl -n argocd create configmap argocd-tls-certs-cm \
+          --from-file=git.lab.rm.se="${ROOT_CA_FILE}" \
+          --from-file=auth.lab.rm.se="${ROOT_CA_FILE}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+
+        kubectl -n argocd patch secret argocd-secret --type merge \
+          -p "{\"stringData\":{\"oidc.keycloak.clientSecret\":\"${ARGOCD_OIDC_SECRET}\"}}"
+
+        ROOT_CA_INDENTED=$(sed 's/^/        /' "${ROOT_CA_FILE}")
+        cat <<EOF > /tmp/argocd-cm-patch.yaml
+        data:
+          url: https://argocd.lab.rm.se
+          oidc.config: |
+            name: Keycloak
+            issuer: https://auth.lab.rm.se/realms/rm-cloud
+            clientID: argocd
+            clientSecret: \$oidc.keycloak.clientSecret
+            requestedScopes: ["openid", "profile", "email", "groups"]
+            rootCA: |
+        ${ROOT_CA_INDENTED}
+        EOF
+        kubectl -n argocd patch configmap argocd-cm --patch-file /tmp/argocd-cm-patch.yaml
+        rm -f /tmp/argocd-cm-patch.yaml
+
+        kubectl -n argocd rollout restart deployment/argocd-server deployment/argocd-repo-server
+        kubectl -n argocd rollout status deployment/argocd-server --timeout=180s
+        kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=180s
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+- name: Fix mgmt-01 DNS (CoreDNS) and Root CA trust
+  hosts: localhost
+  connection: local
+  become: true
+  tasks:
+    - name: Install RM Cloud Root CA on mgmt-01
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../secrets/pki/rm-cloud-root-ca.crt"
+        dest: /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Update mgmt CA trust
+
+    - name: Point mgmt-01 netplan DNS to CoreDNS (192.168.77.236)
+      ansible.builtin.replace:
+        path: /etc/netplan/50-cloud-init.yaml
+        regexp: '192\.168\.77\.7'
+        replace: "{{ core_dns_ip }}"
+      failed_when: false
+      register: mgmt_netplan_changed
+
+    - name: Apply mgmt-01 netplan changes
+      ansible.builtin.command:
+        cmd: netplan apply
+      when: mgmt_netplan_changed.changed
+      changed_when: true
+  handlers:
+    - name: Update mgmt CA trust
+      ansible.builtin.command:
+        cmd: update-ca-certificates
+      changed_when: true
+
+- name: Update CoreDNS Zone/Corefile, Fix Node Netplan DNS, and Configure Gitea OAuth2
+  hosts: edge_lb:core_infra:nora_cache:gitea_server:observability:k8s_cluster
+  become: true
+  tasks:
+    - name: Replace unreachable 192.168.77.7 in node netplan with CoreDNS
+      ansible.builtin.replace:
+        path: /etc/netplan/50-cloud-init.yaml
+        regexp: '192\.168\.77\.7'
+        replace: "{% if inventory_hostname != 'core-01.lab.rm.se' %}{{ core_dns_ip }}{% else %}8.8.8.8{% endif %}"
+      failed_when: false
+      register: node_netplan_changed
+
+    - name: Apply netplan on nodes when changed
+      ansible.builtin.command:
+        cmd: netplan apply
+      when: node_netplan_changed.changed
+      changed_when: true
+
+    - name: Update CoreDNS Corefile and lab.hosts on core-01
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { src: "{{ playbook_dir }}/../roles/coredns/templates/Corefile.j2", dest: "/etc/coredns/Corefile" }
+        - { src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2", dest: "/etc/coredns/lab.hosts" }
+      when: "'core_infra' in group_names"
+      notify: Restart coredns
+
+    - name: Flush handlers so CoreDNS has updated records before Gitea OAuth discovery
+      ansible.builtin.meta: flush_handlers
+
+    - name: Load Gitea OIDC client secret from controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../../../secrets/oidc.env"
+      register: git_oidc_env_slurp
+      when: "'gitea_server' in group_names"
+      no_log: true
+
+    - name: Register Keycloak OAuth2 provider in Gitea (idempotent)
+      become_user: git
+      vars:
+        gitea_oidc_secret: "{{ (git_oidc_env_slurp.content | b64decode | regex_findall('GITEA_OIDC_SECRET=(.*)') | first) | trim }}"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! /usr/local/bin/gitea admin auth list --config /etc/gitea/app.ini | grep -q 'Keycloak'; then
+          /usr/local/bin/gitea admin auth add-oauth \
+            --config /etc/gitea/app.ini \
+            --name Keycloak \
+            --provider openidConnect \
+            --key gitea \
+            --secret "{{ gitea_oidc_secret }}" \
+            --auto-discover-url "https://auth.lab.rm.se/realms/rm-cloud/.well-known/openid-configuration" \
+            --scopes "openid profile email"
+          echo "CREATED"
+        fi
+      args:
+        executable: /bin/bash
+      register: gitea_oauth
+      when: "'gitea_server' in group_names"
+      no_log: true
+      changed_when: "'CREATED' in gitea_oauth.stdout"
+  handlers:
+    - name: Restart coredns
+      ansible.builtin.systemd:
+        name: coredns
+        state: restarted
+
+- name: Configure Grafana Generic OAuth (Keycloak) and Tempo HTTPS Datasource on obs-01
+  hosts: observability
+  become: true
+  tasks:
+    - name: Load OIDC client secrets on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../../../secrets/oidc.env"
+      register: oidc_env_slurp
+      no_log: true
+
+    - name: Update Grafana Tempo datasource URL with TLS skip verify
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/observability_core/templates/datasources.yml.j2"
+        dest: /opt/observability/grafana-provisioning/datasources/datasources.yml
+        mode: "0644"
+      notify: Restart observability stack
+
+    - name: Configure Grafana OIDC environment in docker-compose.yml
+      vars:
+        grafana_oidc_secret: "{{ (oidc_env_slurp.content | b64decode | regex_findall('GRAFANA_OIDC_SECRET=(.*)') | first) | trim }}"
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/observability_core/templates/docker-compose.yml.j2"
+        dest: /opt/observability/docker-compose.yml
+        mode: "0600"
+      no_log: true
+      notify: Restart observability stack
+  handlers:
+    - name: Restart observability stack
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd /opt/observability && docker compose up -d grafana
+      args:
+        executable: /bin/bash
+      changed_when: true

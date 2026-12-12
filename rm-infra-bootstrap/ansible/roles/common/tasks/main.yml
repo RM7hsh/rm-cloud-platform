@@ -1,0 +1,169 @@
+---
+- name: Ensure /etc/systemd/resolved.conf.d exists
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Remove unreachable legacy 192.168.77.7 from cloud-init netplan if present
+  ansible.builtin.replace:
+    path: /etc/netplan/50-cloud-init.yaml
+    regexp: '192\.168\.77\.7'
+    replace: "{% if inventory_hostname != 'core-01.lab.rm.se' %}{{ core_dns_ip }}{% else %}8.8.8.8{% endif %}"
+  failed_when: false
+  register: netplan_dns_changed
+
+- name: Apply netplan DNS update when modified
+  ansible.builtin.command:
+    cmd: netplan apply
+  when: netplan_dns_changed.changed
+  changed_when: true
+
+- name: Configure systemd-resolved with CoreDNS (if not core-01) and resilient upstream DNS
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/99-rm-cloud.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Resolve]
+      DNS={% if inventory_hostname != 'core-01.lab.rm.se' %}{{ core_dns_ip }} {% endif %}8.8.8.8 1.1.1.1
+      FallbackDNS=77.88.8.8
+  notify: Restart systemd-resolved
+
+- name: Flush DNS configuration before apt operations
+  ansible.builtin.meta: flush_handlers
+
+- name: Stop and disable unattended-upgrades timers to avoid apt locks
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop:
+    - unattended-upgrades
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+  failed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Switch Ubuntu apt sources to fast Yandex mirror
+  ansible.builtin.replace:
+    path: /etc/apt/sources.list.d/ubuntu.sources
+    regexp: 'http://(archive|security)\.ubuntu\.com/ubuntu'
+    replace: 'http://mirror.yandex.ru/ubuntu'
+  register: apt_sources_changed
+  failed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Check if local apt-cacher-ng (192.168.77.61:3142) is reachable
+  ansible.builtin.wait_for:
+    host: 192.168.77.61
+    port: 3142
+    timeout: 2
+  register: apt_proxy_check
+  ignore_errors: true
+
+- name: Configure apt-cacher-ng proxy when reachable
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/02proxy
+    content: |
+      Acquire::http::Proxy "{{ apt_cacher_proxy }}";
+      Acquire::https::Proxy "DIRECT";
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - ansible_os_family == "Debian"
+    - apt_proxy_check is succeeded
+
+- name: Remove stale apt proxy config when apt-cacher-ng is unreachable
+  ansible.builtin.file:
+    path: /etc/apt/apt.conf.d/02proxy
+    state: absent
+  when:
+    - ansible_os_family == "Debian"
+    - apt_proxy_check is failed
+
+- name: Wait for cloud-init apt locks to clear
+  ansible.builtin.shell: |
+    while fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
+      sleep 3
+    done
+  changed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Refresh apt cache from Yandex mirror
+  ansible.builtin.apt:
+    update_cache: true
+    lock_timeout: 120
+  when: ansible_os_family == "Debian"
+
+- name: Install baseline utility packages
+  ansible.builtin.apt:
+    name:
+      - curl
+      - wget
+      - jq
+      - ca-certificates
+      - gnupg
+      - chrony
+      - net-tools
+      - iputils-ping
+      - dnsutils
+      - tcpdump
+      - htop
+      - unzip
+      - prometheus-node-exporter
+    state: present
+    lock_timeout: 120
+  when: ansible_os_family == "Debian"
+
+- name: Ensure chrony and node_exporter are enabled and running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - chrony
+    - prometheus-node-exporter
+
+- name: Ensure /etc/hosts contains core platform hostnames
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} ANSIBLE MANAGED RM-CLOUD-PLATFORM"
+    block: |
+      {{ vip_k8s_api }} k8s-api.{{ lab_domain }}
+      {{ vip_ingress }} auth.{{ lab_domain }} argocd.{{ lab_domain }} grafana.{{ lab_domain }} hubble.{{ lab_domain }} s3.{{ lab_domain }}
+      {{ openbao_ip }} {{ openbao_fqdn }} core-01.{{ lab_domain }}
+      {{ nora_ip }} {{ nora_fqdn }} nora-01.{{ lab_domain }}
+      {{ gitea_ip }} {{ gitea_fqdn }} git-01.{{ lab_domain }}
+      {{ obs_ip }} obs-01.{{ lab_domain }} vm.{{ lab_domain }} vlogs.{{ lab_domain }}
+
+- name: Disable swap immediately if active
+  ansible.builtin.command:
+    cmd: swapoff -a
+  when: ansible_swaptotal_mb | default(0) | int > 0
+  changed_when: true
+
+- name: Ensure swap is absent from /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '\sswap\s'
+    state: absent
+
+- name: Configure Linux kernel sysctl tuning for Kubernetes, eBPF & HAProxy
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-rm-cloud.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      net.ipv4.ip_forward = 1
+      net.ipv4.ip_nonlocal_bind = 1
+      net.ipv6.conf.all.forwarding = 1
+      fs.inotify.max_user_watches = 524288
+      fs.inotify.max_user_instances = 8192
+      vm.max_map_count = 262144
+  notify: Reload sysctl

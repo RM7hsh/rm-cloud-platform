@@ -1,0 +1,422 @@
+---
+- name: Configure core-01 as authoritative LAN NTP server (chrony) when UDP/123 upstream is blocked
+  hosts: core_infra
+  become: true
+  tasks:
+    - name: Ensure chrony package is installed on core-01
+      ansible.builtin.apt:
+        name: chrony
+        state: present
+        update_cache: false
+
+    - name: Sync core-01 system clock to HTTPS Date header from mirror.yandex.ru if skewed
+      ansible.builtin.shell: |
+        set -euo pipefail
+        HDR=$(curl -4 -fsI --max-time 5 https://mirror.yandex.ru | grep -i '^date:' | sed 's/^[Dd]ate:[[:space:]]*//; s/\r$//')
+        if [ -n "${HDR}" ]; then
+          TARGET_TS=$(date -u -d "${HDR}" +%s)
+          NOW_TS=$(date -u +%s)
+          DIFF=$(( TARGET_TS - NOW_TS ))
+          ABS_DIFF=${DIFF#-}
+          if [ "${ABS_DIFF}" -gt 2 ]; then
+            date -u -s "${HDR}" >/dev/null
+            echo "SYNCED"
+          fi
+        fi
+      args:
+        executable: /bin/bash
+      register: htp_sync
+      changed_when: "'SYNCED' in htp_sync.stdout"
+
+    - name: Configure chrony on core-01 to serve LAN 192.168.77.0/24
+      ansible.builtin.copy:
+        dest: /etc/chrony/conf.d/99-rm-ntp-server.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          allow 192.168.77.0/24
+          local stratum 10
+      notify: Restart core chrony
+
+    - name: Ensure core-01 chrony is restarted immediately if updated
+      ansible.builtin.meta: flush_handlers
+  handlers:
+    - name: Restart core chrony
+      ansible.builtin.systemd:
+        name: chrony
+        state: restarted
+        enabled: true
+
+- name: Ensure healthy CoreDNS routing, chrony clock sync, and node netplan DNS before Layer 2 deployment
+  hosts: edge_lb:core_infra:nora_cache:gitea_server:observability:k8s_cluster
+  become: true
+  tasks:
+    - name: Ensure chrony package is installed across platform nodes
+      ansible.builtin.apt:
+        name: chrony
+        state: present
+        update_cache: false
+      when: "'core_infra' not in group_names"
+
+    - name: Point node chrony clients to core-01 (192.168.77.236) and force immediate makestep
+      ansible.builtin.copy:
+        dest: /etc/chrony/conf.d/99-rm-ntp-client.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {{ core_dns_ip }} iburst prefer minpoll 3 maxpoll 5
+          makestep 0.1 -1
+      when: "'core_infra' not in group_names"
+      notify: Restart and step node chrony
+
+    - name: Replace unreachable 192.168.77.7 in node netplan with CoreDNS
+      ansible.builtin.replace:
+        path: /etc/netplan/50-cloud-init.yaml
+        regexp: '192\.168\.77\.7'
+        replace: "{% if inventory_hostname != 'core-01.lab.rm.se' %}{{ core_dns_ip }}{% else %}8.8.8.8{% endif %}"
+      failed_when: false
+      register: node_netplan_fix
+
+    - name: Apply netplan on nodes when changed
+      ansible.builtin.command:
+        cmd: netplan apply
+      when: node_netplan_fix.changed
+      changed_when: true
+
+    - name: Update CoreDNS Corefile and lab.hosts on core-01
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { src: "{{ playbook_dir }}/../roles/coredns/templates/Corefile.j2", dest: "/etc/coredns/Corefile" }
+        - { src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2", dest: "/etc/coredns/lab.hosts" }
+      when: "'core_infra' in group_names"
+      notify: Restart coredns
+  handlers:
+    - name: Restart and step node chrony
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl enable --now chrony
+        systemctl restart chrony
+        sleep 2
+        chronyc -a makestep || true
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Restart coredns
+      ansible.builtin.systemd:
+        name: coredns
+        state: restarted
+
+- name: Ensure mgmt-01 uses CoreDNS, chrony NTP sync, and trusts RM Cloud Root CA
+  hosts: localhost
+  connection: local
+  become: true
+  tasks:
+    - name: Install chrony on mgmt-01 and sync to core-01
+      ansible.builtin.apt:
+        name: chrony
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Configure chrony client on mgmt-01
+      ansible.builtin.copy:
+        dest: /etc/chrony/conf.d/99-rm-ntp-client.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {{ core_dns_ip }} iburst prefer
+          makestep 0.1 -1
+      notify: Step mgmt chrony
+    - name: Replace unreachable 192.168.77.7 on mgmt-01 netplan
+      ansible.builtin.replace:
+        path: /etc/netplan/50-cloud-init.yaml
+        regexp: '192\.168\.77\.7'
+        replace: "{{ core_dns_ip }}"
+      failed_when: false
+      register: mgmt_netplan_fix
+
+    - name: Apply mgmt-01 netplan
+      ansible.builtin.command:
+        cmd: netplan apply
+      when: mgmt_netplan_fix.changed
+      changed_when: true
+
+    - name: Install RM Cloud Root CA on mgmt-01
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../secrets/pki/rm-cloud-root-ca.crt"
+        dest: /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Update mgmt CA trust
+  handlers:
+    - name: Step mgmt chrony
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl enable --now chrony
+        systemctl restart chrony
+        sleep 2
+        chronyc -a makestep || true
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Update mgmt CA trust
+      ansible.builtin.command:
+        cmd: update-ca-certificates
+      changed_when: true
+
+- name: Bootstrap Gitea Admin User, Organization, and Repositories via CLI/API
+  hosts: gitea_server
+  become: true
+  tasks:
+    - name: Wait for Gitea HTTP port 3000 to be listening
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 3000
+        timeout: 60
+
+    - name: Create Gitea admin user (idempotent)
+      become_user: git
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! /usr/local/bin/gitea admin user list --config /etc/gitea/app.ini | awk '{print $2}' | grep -qx 'rm-admin'; then
+          /usr/local/bin/gitea admin user create \
+            --config /etc/gitea/app.ini \
+            --username rm-admin \
+            --password '{{ gitea_admin_password | default("RmCloudGit2026!") }}' \
+            --email admin@lab.rm.se \
+            --admin --must-change-password=false
+          echo "CREATED"
+        fi
+      register: gitea_user_create
+      args:
+        executable: /bin/bash
+      changed_when: "'CREATED' in gitea_user_create.stdout"
+
+    - name: Generate Gitea API access token for automation (idempotent)
+      become_user: git
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ ! -f /var/lib/gitea/.automation_token ]; then
+          /usr/local/bin/gitea admin user generate-access-token \
+            --config /etc/gitea/app.ini \
+            --username rm-admin \
+            --token-name rm-automation \
+            --scopes all --raw > /var/lib/gitea/.automation_token
+          chmod 600 /var/lib/gitea/.automation_token
+          echo "CREATED"
+        fi
+        cat /var/lib/gitea/.automation_token
+      register: gitea_token_out
+      args:
+        executable: /bin/bash
+      changed_when: "'CREATED' in gitea_token_out.stdout"
+      no_log: true
+
+    - name: Store Gitea admin token on mgmt-01 secrets
+      delegate_to: localhost
+      become: false
+      ansible.builtin.copy:
+        content: |
+          GITEA_URL=https://{{ gitea_fqdn }}
+          GITEA_USER=rm-admin
+          GITEA_PASSWORD={{ gitea_admin_password | default('RmCloudGit2026!') }}
+          GITEA_TOKEN={{ gitea_token_out.stdout_lines[-1] | trim }}
+        dest: "{{ playbook_dir }}/../../../secrets/gitea.env"
+        mode: "0600"
+      no_log: true
+
+- name: Seed Gitea org (rm-cloud) & repos and deploy Layer 2 Kubernetes Platform Stack
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ playbook_dir }}/../../../secrets/kubeconfig"
+    k8s_platform_dir: "{{ playbook_dir }}/../../../rm-k8s-platform"
+    root_dir: "{{ playbook_dir }}/../../.."
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  tasks:
+    - name: Read Gitea credentials from secrets
+      ansible.builtin.slurp:
+        src: "{{ root_dir }}/secrets/gitea.env"
+      register: gitea_env_raw
+      no_log: true
+
+    - name: Create rm-cloud org and 5 repositories in Gitea API and push local repos
+      ansible.builtin.shell: |
+        set -euo pipefail
+        eval "$(cat {{ root_dir }}/secrets/gitea.env)"
+        API="http://192.168.77.238:3000/api/v1"
+
+        # Create org rm-cloud
+        curl -fsS -o /dev/null -H "Authorization: token ${GITEA_TOKEN}" "${API}/orgs/rm-cloud" || \
+          curl -fsS -X POST -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" \
+            -d '{"username":"rm-cloud","visibility":"public"}' "${API}/orgs"
+
+        for repo in rm-cloud-platform rm-infra-bootstrap rm-k8s-platform rm-telemetry-service rm-sre-toolkit; do
+          curl -fsS -o /dev/null -H "Authorization: token ${GITEA_TOKEN}" "${API}/repos/rm-cloud/${repo}" || \
+            curl -fsS -X POST -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" \
+              -d "{\"name\":\"${repo}\",\"private\":false}" "${API}/orgs/rm-cloud/repos"
+        done
+
+        # Push rm-k8s-platform and rm-telemetry-service into Gitea
+        for repo in rm-k8s-platform rm-telemetry-service rm-sre-toolkit rm-infra-bootstrap; do
+          TMPDIR=$(mktemp -d)
+          cp -a "{{ root_dir }}/${repo}/." "$TMPDIR/"
+          cd "$TMPDIR"
+          rm -rf .git secrets
+          git init -b main
+          git config user.name "rm-admin"
+          git config user.email "admin@lab.rm.se"
+          git add .
+          git commit -m "Initial automated bootstrap" || true
+          git push -f "http://${GITEA_USER}:${GITEA_TOKEN}@192.168.77.238:3000/rm-cloud/${repo}.git" main
+          rm -rf "$TMPDIR"
+        done
+      changed_when: true
+
+    - name: Add Platform Helm Repositories
+      ansible.builtin.shell: |
+        set -euo pipefail
+        helm repo add cilium https://helm.cilium.io/ --force-update
+        helm repo add jetstack https://charts.jetstack.io --force-update
+        helm repo add external-secrets https://charts.external-secrets.io --force-update
+        helm repo add ceph-csi-operator https://ceph.github.io/ceph-csi-operator --force-update
+        helm repo add cnpg https://cloudnative-pg.github.io/charts --force-update
+        helm repo add kyverno https://kyverno.github.io/kyverno/ --force-update
+        helm repo add aqua https://aquasecurity.github.io/helm-charts/ --force-update
+        helm repo add vm https://victoriametrics.github.io/helm-charts/ --force-update
+        helm repo add vector https://helm.vector.dev --force-update
+        helm repo add external-dns https://kubernetes-sigs.github.io/external-dns/ --force-update
+        helm repo add vmware-tanzu https://vmware-tanzu.github.io/helm-charts --force-update
+        helm repo add grafana https://grafana.github.io/helm-charts --force-update
+        helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts --force-update
+        helm repo update
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Install cert-manager & External Secrets Operator
+      ansible.builtin.shell: |
+        set -euo pipefail
+        is_deployed() { [ "$(helm status "$1" -n "$2" -o json 2>/dev/null | jq -r '.info.status // empty')" = "deployed" ]; }
+        if ! is_deployed cert-manager cert-manager; then
+          helm upgrade --install cert-manager jetstack/cert-manager \
+            --namespace cert-manager --create-namespace \
+            --set crds.enabled=true --wait --timeout 10m
+          echo "CHANGED"
+        fi
+        if ! is_deployed external-secrets external-secrets; then
+          helm upgrade --install external-secrets external-secrets/external-secrets \
+            --namespace external-secrets --create-namespace --wait --timeout 10m
+          echo "CHANGED"
+        fi
+      args:
+        executable: /bin/bash
+      register: helm_cert_eso
+      changed_when: "'CHANGED' in helm_cert_eso.stdout"
+
+    - name: Install Rook-Ceph Operator and Cluster (RBD + S3 RGW from GitHub chart)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ROOK_VERSION="v1.21.3"
+        ROOK_DIR="/tmp/rook-ceph-chart-${ROOK_VERSION}"
+        CSI_ENABLED=$(kubectl -n rook-ceph get cm rook-ceph-operator-config -o jsonpath='{.data.ROOK_CREATE_CSI_OPERATOR_RESOURCES}' 2>/dev/null || true)
+        ROOK_STATUS=$(helm status rook-ceph -n rook-ceph -o json 2>/dev/null | jq -r '.info.status // empty' || true)
+        CSI_SA=$(kubectl -n rook-ceph get sa ceph-csi-rbd-ctrlplugin-sa -o name 2>/dev/null || true)
+        if [ ! -f "${ROOK_DIR}/deploy/charts/rook-ceph/Chart.yaml" ] || [ ! -f "${ROOK_DIR}/deploy/examples/csi-operator.yaml" ]; then
+          rm -rf "${ROOK_DIR}"
+          git clone --depth 1 --branch "${ROOK_VERSION}" --filter=blob:none --sparse \
+            https://github.com/rook/rook.git "${ROOK_DIR}"
+          git -C "${ROOK_DIR}" sparse-checkout set deploy/charts/rook-ceph deploy/charts/library deploy/examples
+        fi
+        if [ -z "${CSI_SA}" ]; then
+          python3 -c '
+        import sys, yaml
+        with open(sys.argv[1]) as f:
+            docs = [d for d in yaml.safe_load_all(f) if d and d.get("kind") in ("ServiceAccount","Role","RoleBinding","ClusterRole","ClusterRoleBinding") and ("-ctrlplugin-" in d.get("metadata",{}).get("name","") or "-nodeplugin-" in d.get("metadata",{}).get("name",""))]
+        print(yaml.safe_dump_all(docs))
+        ' "${ROOK_DIR}/deploy/examples/csi-operator.yaml" | kubectl apply -f -
+        fi
+        if [ "${ROOK_STATUS}" != "deployed" ] || [ "${CSI_ENABLED}" != "true" ] || [ -z "${CSI_SA}" ]; then
+          helm dependency update "${ROOK_DIR}/deploy/charts/rook-ceph"
+          helm upgrade --install rook-ceph "${ROOK_DIR}/deploy/charts/rook-ceph" \
+            --namespace rook-ceph --create-namespace \
+            --set "image.tag=${ROOK_VERSION}" \
+            --set "csi.createCsiOperatorResources=true" \
+            --set "ceph-csi-operator.controllerManager.manager.env.csiServiceAccountPrefix=ceph-csi-" \
+            --wait --timeout 10m
+          kubectl -n rook-ceph rollout restart deployment/rook-ceph-operator deployment/ceph-csi-controller-manager || true
+          kubectl -n rook-ceph rollout status deployment/rook-ceph-operator --timeout=120s || true
+          echo "CHANGED"
+        fi
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/rook-ceph/ceph-cluster-and-s3.yaml"
+        PHASE=$(kubectl -n rook-ceph get cephcluster rook-ceph -o jsonpath='{.status.phase}' || true)
+        if [ "${PHASE}" != "Ready" ]; then
+          kubectl -n rook-ceph rollout restart deployment/rook-ceph-mon-a deployment/rook-ceph-mon-b deployment/rook-ceph-mon-c deployment/rook-ceph-operator || true
+        fi
+      args:
+        executable: /bin/bash
+      register: helm_rook
+      changed_when: "'CHANGED' in helm_rook.stdout"
+
+    - name: Install CloudNativePG, Kyverno, Trivy Operator, Tetragon, ExternalDNS, Velero (manual)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        is_deployed() { [ "$(helm status "$1" -n "$2" -o json 2>/dev/null | jq -r '.info.status // empty')" = "deployed" ]; }
+        if ! is_deployed cnpg cnpg-system; then
+          helm upgrade --install cnpg cnpg/cloudnative-pg --namespace cnpg-system --create-namespace --wait --timeout 10m
+        fi
+        kubectl -n kyverno delete job kyverno-check-legacy-policies --ignore-not-found --wait=false
+        kubectl -n kyverno delete pod -l job-name=kyverno-check-legacy-policies --grace-period=0 --force --ignore-not-found
+        if ! is_deployed kyverno kyverno; then
+          helm upgrade --install kyverno kyverno/kyverno --namespace kyverno --create-namespace \
+            --set global.image.registry=ghcr.io --wait --timeout 10m
+        fi
+        if ! is_deployed trivy-operator trivy-system; then
+          helm upgrade --install trivy-operator aqua/trivy-operator --namespace trivy-system --create-namespace \
+            --set "nodeCollector.tolerations[0].operator=Exists" --wait --timeout 10m
+        fi
+        if ! is_deployed tetragon kube-system; then
+          helm upgrade --install tetragon cilium/tetragon --namespace kube-system --wait --timeout 10m
+        fi
+        if ! is_deployed external-dns kube-system; then
+          helm upgrade --install external-dns external-dns/external-dns \
+            --namespace kube-system \
+            --set provider.name=coredns \
+            --set policy=upsert-only \
+            --set "sources[0]=service" \
+            --set "sources[1]=gateway-httproute" \
+            --set "env[0].name=ETCD_URLS" \
+            --set "env[0].value=http://192.168.77.236:2379" \
+            --set "domainFilters[0]=lab.rm.se" --wait --timeout 10m
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Install VictoriaMetrics Operator (vmagent/vmalert) and Vector DaemonSet
+      ansible.builtin.shell: |
+        set -euo pipefail
+        is_deployed() { [ "$(helm status "$1" -n "$2" -o json 2>/dev/null | jq -r '.info.status // empty')" = "deployed" ]; }
+        if ! is_deployed vm-operator observability; then
+          helm upgrade --install vm-operator vm/victoria-metrics-operator \
+            --namespace observability --create-namespace --wait --timeout 10m
+        fi
+        if ! is_deployed vector observability; then
+          helm upgrade --install vector vector/vector \
+            --namespace observability -f "{{ k8s_platform_dir }}/platform/observability-k8s/vector-values.yaml" --wait --timeout 10m
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false

@@ -1,0 +1,18 @@
+---
+- name: Restrict Unbound access-control in my-network.conf (remove 0.0.0.0/0)
+  ansible.builtin.lineinfile:
+    path: /etc/unbound/unbound.conf.d/my-network.conf
+    regexp: '^\s*access-control:\s*0\.0\.0\.0/0\s+allow'
+    line: '    access-control: 192.168.0.0/16 allow'
+  notify: Restart unbound
+
+- name: Deploy cleaned rm-se.conf with live records and lab.rm.se delegation to CoreDNS
+  ansible.builtin.template:
+    src: rm-se.conf.j2
+    dest: /etc/unbound/unbound.conf.d/rm-se.conf
+    owner: root
+    group: root
+    mode: "0644"
+    backup: true
+    validate: /usr/sbin/unbound-checkconf %s
+  notify: Restart unbound

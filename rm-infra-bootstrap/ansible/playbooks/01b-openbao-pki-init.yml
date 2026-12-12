@@ -1,0 +1,170 @@
+---
+- name: Initialize, Unseal, and Configure OpenBao PKI CA & Auth Methods
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    openbao_addr: "http://192.168.77.236:8200"
+    secrets_dir: "{{ playbook_dir }}/../../../secrets"
+    init_file: "{{ playbook_dir }}/../../../secrets/openbao_init.json"
+    pki_dir: "{{ playbook_dir }}/../../../secrets/pki"
+  tasks:
+    - name: Ensure local secrets and pki directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ secrets_dir }}"
+        - "{{ pki_dir }}"
+
+    - name: Wait for OpenBao API to become responsive
+      ansible.builtin.uri:
+        url: "{{ openbao_addr }}/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200"
+        method: GET
+      register: bao_health
+      retries: 15
+      delay: 2
+      until: bao_health.status == 200
+
+    - name: Check if OpenBao is already initialized
+      ansible.builtin.stat:
+        path: "{{ init_file }}"
+      register: init_stat
+
+    - name: Initialize OpenBao (3 shares, threshold 2) and store keys locally
+      ansible.builtin.shell: |
+        set -euo pipefail
+        BAO_ADDR="{{ openbao_addr }}" bao operator init -key-shares=3 -key-threshold=2 -format=json > "{{ init_file }}"
+        chmod 600 "{{ init_file }}"
+      args:
+        executable: /bin/bash
+      when: not (bao_health.json.initialized | default(false)) and not init_stat.stat.exists
+      changed_when: true
+
+    - name: Read OpenBao init JSON from local secrets
+      ansible.builtin.slurp:
+        src: "{{ init_file }}"
+      register: bao_init_raw
+
+    - name: Parse OpenBao keys and root token
+      ansible.builtin.set_fact:
+        bao_init: "{{ bao_init_raw.content | b64decode | from_json }}"
+      no_log: true
+
+    - name: Check current seal status
+      ansible.builtin.uri:
+        url: "{{ openbao_addr }}/v1/sys/seal-status"
+        method: GET
+      register: seal_status
+
+    - name: Unseal OpenBao automatically using stored keys
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export BAO_ADDR="{{ openbao_addr }}"
+        bao operator unseal "{{ bao_init.unseal_keys_b64[0] }}"
+        bao operator unseal "{{ bao_init.unseal_keys_b64[1] }}"
+      args:
+        executable: /bin/bash
+      when: seal_status.json.sealed | bool
+      no_log: true
+      changed_when: true
+
+    - name: Configure PKI Root CA, Intermediate CA (lab.rm.se), KV v2, and Kubernetes Auth
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export BAO_ADDR="{{ openbao_addr }}"
+        export BAO_TOKEN="{{ bao_init.root_token }}"
+
+        # Enable KV v2
+        bao secrets list -format=json | jq -e '."kv/"' >/dev/null || bao secrets enable -path=kv kv-v2
+
+        # Enable Root PKI
+        if ! bao secrets list -format=json | jq -e '."pki/"' >/dev/null; then
+          bao secrets enable pki
+          bao secrets tune -max-lease-ttl=87600h pki
+          bao write -field=certificate pki/root/generate/internal \
+            common_name="RM Cloud Root CA" \
+            ttl=87600h > "{{ pki_dir }}/rm-cloud-root-ca.crt"
+          bao write pki/config/urls \
+            issuing_certificates="{{ openbao_addr }}/v1/pki/ca" \
+            crl_distribution_points="{{ openbao_addr }}/v1/pki/crl"
+        fi
+
+        # Enable Intermediate PKI
+        if ! bao secrets list -format=json | jq -e '."pki_int/"' >/dev/null; then
+          bao secrets enable -path=pki_int pki
+          bao secrets tune -max-lease-ttl=43800h pki_int
+          bao write -field=csr pki_int/intermediate/generate/internal \
+            common_name="RM Cloud Intermediate CA" > /tmp/pki_int.csr
+          bao write -field=certificate pki/root/sign-intermediate \
+            csr=@/tmp/pki_int.csr \
+            format=pem_bundle ttl=43800h > /tmp/pki_int.pem
+          bao write pki_int/intermediate/set-signed certificate=@/tmp/pki_int.pem
+          rm -f /tmp/pki_int.csr /tmp/pki_int.pem
+        fi
+
+        # Configure PKI role for *.lab.rm.se
+        bao write pki_int/roles/lab-rm-se \
+          allowed_domains="lab.rm.se" \
+          allow_subdomains=true \
+          allow_bare_domains=true \
+          max_ttl="720h"
+
+        # Issue wildcard TLS cert for HAProxy
+        bao write -format=json pki_int/issue/lab-rm-se \
+          common_name="*.lab.rm.se" \
+          alt_names="lab.rm.se,vault.lab.rm.se,git.lab.rm.se,nora.lab.rm.se,grafana.lab.rm.se,vm.lab.rm.se,vlogs.lab.rm.se,alertmanager.lab.rm.se" \
+          ttl="720h" > /tmp/haproxy_cert.json
+
+        jq -r '.data.certificate + "\n" + (.data.ca_chain | join("\n")) + "\n" + .data.private_key' /tmp/haproxy_cert.json > "{{ pki_dir }}/lab.rm.se.pem"
+        chmod 600 "{{ pki_dir }}/lab.rm.se.pem"
+        rm -f /tmp/haproxy_cert.json
+
+        # Enable Kubernetes auth method (configured once K8s API is ready)
+        bao auth list -format=json | jq -e '."kubernetes/"' >/dev/null || bao auth enable kubernetes
+
+        # Policy for cert-manager & external-secrets
+        bao policy write pki-issuer - <<'EOP'
+        path "pki_int/sign/lab-rm-se" { capabilities = ["create", "update"] }
+        path "pki_int/issue/lab-rm-se" { capabilities = ["create", "update"] }
+        path "kv/data/*" { capabilities = ["read", "list"] }
+        EOP
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+- name: Distribute OpenBao-issued wildcard TLS cert to HAProxy edge nodes and Root CA to all VMs
+  hosts: edge_lb:core_infra:nora_cache:gitea_server:observability:k8s_cluster
+  become: true
+  tasks:
+    - name: Install RM Cloud Root CA into system trust store
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../secrets/pki/rm-cloud-root-ca.crt"
+        dest: /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Update CA trust
+
+    - name: Deploy OpenBao-signed wildcard PEM to HAProxy
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../secrets/pki/lab.rm.se.pem"
+        dest: /etc/haproxy/certs/lab.rm.se.pem
+        owner: root
+        group: haproxy
+        mode: "0640"
+      when: "'edge_lb' in group_names"
+      notify: Reload haproxy
+  handlers:
+    - name: Update CA trust
+      ansible.builtin.command:
+        cmd: update-ca-certificates
+      changed_when: true
+
+    - name: Reload haproxy
+      ansible.builtin.systemd:
+        name: haproxy
+        state: reloaded

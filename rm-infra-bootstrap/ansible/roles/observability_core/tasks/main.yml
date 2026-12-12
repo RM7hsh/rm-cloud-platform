@@ -1,0 +1,69 @@
+---
+- name: Install Docker Engine on obs-01 for unified Observability stack
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - docker-compose-v2
+    state: present
+    lock_timeout: 120
+
+- name: Ensure Docker is running
+  ansible.builtin.systemd:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Create Observability directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /opt/observability
+    - /opt/observability/vm-data
+    - /opt/observability/vlogs-data
+    - /opt/observability/grafana-data
+    - /opt/observability/grafana-provisioning/datasources
+    - /opt/observability/grafana-provisioning/dashboards
+    - /opt/observability/rules
+    - /opt/observability/alertmanager
+
+- name: Deploy Observability configs (vmagent, rules, alertmanager, grafana datasources, compose)
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: "docker-compose.yml.j2", dest: "/opt/observability/docker-compose.yml" }
+    - { src: "vmagent.yml.j2", dest: "/opt/observability/vmagent.yml" }
+    - { src: "alerts.yml.j2", dest: "/opt/observability/rules/alerts.yml" }
+    - { src: "alertmanager.yml.j2", dest: "/opt/observability/alertmanager/alertmanager.yml" }
+    - { src: "datasources.yml.j2", dest: "/opt/observability/grafana-provisioning/datasources/datasources.yml" }
+    - { src: "dashboards-provider.yml.j2", dest: "/opt/observability/grafana-provisioning/dashboards/provider.yml" }
+  notify: Restart observability stack
+
+- name: Copy Grafana dashboards-as-code from rm-sre-toolkit
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../../rm-sre-toolkit/dashboards/rm-cloud-overview.json"
+    dest: /opt/observability/grafana-provisioning/dashboards/rm-cloud-overview.json
+    owner: "472"
+    group: "472"
+    mode: "0644"
+
+- name: Set Grafana data ownership (uid 472)
+  ansible.builtin.file:
+    path: /opt/observability/grafana-data
+    state: directory
+    owner: "472"
+    group: "472"
+    mode: "0755"
+
+- name: Start Observability stack via Docker Compose
+  ansible.builtin.command:
+    cmd: docker compose -f /opt/observability/docker-compose.yml up -d
+  register: obs_up
+  changed_when: "'Started' in obs_up.stderr or 'Created' in obs_up.stderr or 'Recreating' in obs_up.stderr"

@@ -1,0 +1,11 @@
+secrets/
+*.tfstate*
+*.tfplan*
+.terraform/
+*.tfvars
+!*.tfvars.example
+*.env
+!*.env.example
+inventory/hosts.yml
+inventory/hosts.ini
+.DS_Store

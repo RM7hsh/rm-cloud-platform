@@ -1,0 +1,22 @@
+# Local secrets, state, credentials & private keys (NEVER PUSH TO GIT)
+secrets/
+**/secrets/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.*
+.terraform/
+.terraform.lock.hcl
+*.tfvars
+!*.tfvars.example
+*.env
+!*.env.example
+*.key
+*.pem
+*.crt
+!**/ca-public-placeholder*
+kubeconfig
+kubeconfig*
+**/inventory/hosts.yml
+**/inventory/hosts.ini
+.DS_Store

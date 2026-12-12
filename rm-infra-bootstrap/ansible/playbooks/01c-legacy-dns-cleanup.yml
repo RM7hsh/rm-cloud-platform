@@ -1,0 +1,6 @@
+---
+- name: Clean legacy Unbound DNS on 192.168.77.7 and delegate lab.rm.se
+  hosts: dns_legacy
+  become: true
+  roles:
+    - dns_unbound_cleanup

@@ -1,0 +1,57 @@
+all:
+  vars:
+    ansible_user: user
+    ansible_become: true
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"
+  children:
+    edge_lb:
+      hosts:
+        lb-01.lab.rm.se:
+          ansible_host: ${core_vms["lb-01"].ip}
+          keepalived_state: MASTER
+          keepalived_priority: 150
+        lb-02.lab.rm.se:
+          ansible_host: ${core_vms["lb-02"].ip}
+          keepalived_state: BACKUP
+          keepalived_priority: 100
+    core_infra:
+      hosts:
+        core-01.lab.rm.se:
+          ansible_host: ${core_vms["core-01"].ip}
+    nora_cache:
+      hosts:
+        nora-01.lab.rm.se:
+          ansible_host: ${core_vms["nora-01"].ip}
+    gitea_server:
+      hosts:
+        git-01.lab.rm.se:
+          ansible_host: ${core_vms["git-01"].ip}
+    observability:
+      hosts:
+        obs-01.lab.rm.se:
+          ansible_host: ${core_vms["obs-01"].ip}
+    k8s_control_plane:
+      hosts:
+        k8s-cp-01.lab.rm.se:
+          ansible_host: ${k8s_vms["k8s-cp-01"].ip}
+        k8s-cp-02.lab.rm.se:
+          ansible_host: ${k8s_vms["k8s-cp-02"].ip}
+        k8s-cp-03.lab.rm.se:
+          ansible_host: ${k8s_vms["k8s-cp-03"].ip}
+    k8s_workers:
+      hosts:
+        k8s-w-01.lab.rm.se:
+          ansible_host: ${k8s_vms["k8s-w-01"].ip}
+        k8s-w-02.lab.rm.se:
+          ansible_host: ${k8s_vms["k8s-w-02"].ip}
+        k8s-w-03.lab.rm.se:
+          ansible_host: ${k8s_vms["k8s-w-03"].ip}
+    k8s_cluster:
+      children:
+        k8s_control_plane: {}
+        k8s_workers: {}
+    dns_legacy:
+      hosts:
+        dns2.rm.se:
+          ansible_host: 192.168.77.7
+          ansible_user: root

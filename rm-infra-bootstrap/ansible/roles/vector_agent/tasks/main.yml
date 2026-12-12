@@ -1,0 +1,78 @@
+---
+- name: Check if Vector binary is installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/vector
+  register: vector_bin
+
+- name: Download Vector v{{ vector_version }} archive
+  ansible.builtin.get_url:
+    url: "https://github.com/vectordotdev/vector/releases/download/v{{ vector_version }}/vector-{{ vector_version }}-x86_64-unknown-linux-musl.tar.gz"
+    dest: /tmp/vector.tar.gz
+    mode: "0644"
+  when: not vector_bin.stat.exists
+
+- name: Extract Vector binary
+  ansible.builtin.unarchive:
+    src: /tmp/vector.tar.gz
+    dest: /tmp/
+    remote_src: true
+  when: not vector_bin.stat.exists
+
+- name: Install Vector binary to /usr/local/bin/vector
+  ansible.builtin.copy:
+    src: "/tmp/vector-x86_64-unknown-linux-musl/bin/vector"
+    dest: /usr/local/bin/vector
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  when: not vector_bin.stat.exists
+
+- name: Create Vector config and disk buffer directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/vector
+    - /var/lib/vector
+
+- name: Deploy Vector agent configuration
+  ansible.builtin.template:
+    src: vector.yaml.j2
+    dest: /etc/vector/vector.yaml
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/local/bin/vector validate --no-environment --config-yaml %s
+  notify: Restart vector
+
+- name: Deploy Vector systemd unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/vector.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Vector Observability Data Pipeline
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/local/bin/vector --config /etc/vector/vector.yaml
+      Restart=always
+      RestartSec=3s
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart vector
+
+- name: Ensure vector service is started and enabled
+  ansible.builtin.systemd:
+    name: vector
+    state: started
+    enabled: true
+    daemon_reload: true

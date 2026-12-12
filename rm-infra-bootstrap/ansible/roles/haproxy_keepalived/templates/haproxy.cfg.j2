@@ -1,0 +1,131 @@
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    maxconn 8192
+    tune.ssl.default-dh-param 2048
+
+defaults
+    log     global
+    mode    http
+    option  httplog
+    option  dontlognull
+    timeout connect 5s
+    timeout client  60s
+    timeout server  60s
+    timeout tunnel  3600s
+
+# === Prometheus Metrics Exporter (:8404) ===
+frontend prometheus_stats
+    bind *:8404
+    mode http
+    http-request use-service prometheus-exporter if { path /metrics }
+    stats enable
+    stats uri /stats
+    stats refresh 10s
+
+# === VIP 1: Kubernetes Control Plane API (:6443) ===
+frontend k8s_apiserver_fe
+    bind {{ vip_k8s_api }}:6443
+    mode tcp
+    option tcplog
+    default_backend k8s_apiserver_be
+
+backend k8s_apiserver_be
+    mode tcp
+    option httpchk
+    http-check send meth GET uri /readyz
+    http-check expect status 200
+    balance roundrobin
+    default-server inter 3s downinter 5s rise 2 fall 2 slowstart 60s maxconn 512
+{% for host in groups['k8s_control_plane'] %}
+    server {{ host }} {{ hostvars[host]['ansible_host'] }}:6443 check check-ssl verify none
+{% endfor %}
+
+# === VIP 2: HTTP -> HTTPS redirect (:80) ===
+frontend edge_http_fe
+    bind {{ vip_ingress }}:80
+    mode http
+    http-request redirect scheme https code 301
+
+# === VIP 2: HTTPS SNI Router (:443) ===
+# Routes K8s hostnames via L4 SNI passthrough to Cilium Gateway (.190),
+# and VM core UIs to local TLS termination frontend.
+frontend edge_tls_sni
+    bind {{ vip_ingress }}:443
+    mode tcp
+    option tcplog
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req_ssl_hello_type 1 }
+
+    acl sni_core_vms req_ssl_sni -i {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }}
+    use_backend core_tls_termination_be if sni_core_vms
+    default_backend k8s_cilium_gateway_be
+
+backend core_tls_termination_be
+    mode tcp
+    server local_tls 127.0.0.1:8443 send-proxy-v2
+
+backend k8s_cilium_gateway_be
+    mode tcp
+    option tcp-check
+    server cilium_gw 192.168.77.190:443 check
+
+# === Local HTTP/HTTPS Termination for Core VMs (OpenBao, NORA, Gitea, Grafana, Victoria) ===
+frontend core_https_fe
+    bind 127.0.0.1:8443 ssl crt /etc/haproxy/certs/lab.rm.se.pem accept-proxy alpn h2,http/1.1
+    mode http
+    option forwardfor
+    http-request set-header X-Forwarded-Proto https
+    http-request set-header X-Forwarded-Port 443
+
+    acl host_openbao hdr(host) -i {{ openbao_fqdn }}
+    acl host_nora    hdr(host) -i {{ nora_fqdn }}
+    acl host_gitea   hdr(host) -i {{ gitea_fqdn }}
+    acl host_grafana hdr(host) -i {{ grafana_fqdn }}
+    acl host_vm      hdr(host) -i {{ victoria_metrics_fqdn }}
+    acl host_vlogs   hdr(host) -i {{ victoria_logs_fqdn }}
+    acl host_am      hdr(host) -i alertmanager.{{ lab_domain }}
+
+    use_backend be_openbao if host_openbao
+    use_backend be_nora    if host_nora
+    use_backend be_gitea   if host_gitea
+    use_backend be_grafana if host_grafana
+    use_backend be_vm      if host_vm
+    use_backend be_vlogs   if host_vlogs
+    use_backend be_am      if host_am
+
+backend be_openbao
+    mode http
+    server core-01 {{ openbao_ip }}:8200 check
+
+backend be_nora
+    mode http
+    timeout server 300s
+    server nora-01 {{ nora_ip }}:4000 check
+
+backend be_gitea
+    mode http
+    timeout server 300s
+    server git-01 {{ gitea_ip }}:3000 check
+
+backend be_grafana
+    mode http
+    server obs-01 {{ obs_ip }}:3000 check
+
+backend be_vm
+    mode http
+    server obs-01 {{ obs_ip }}:8428 check
+
+backend be_vlogs
+    mode http
+    server obs-01 {{ obs_ip }}:9428 check
+
+backend be_am
+    mode http
+    server obs-01 {{ obs_ip }}:9093 check

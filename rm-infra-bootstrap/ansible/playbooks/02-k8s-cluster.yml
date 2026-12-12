@@ -1,0 +1,128 @@
+---
+- name: Prepare all Kubernetes nodes (containerd, kubeadm, kubelet, kubectl v{{ kubernetes_minor_version }})
+  hosts: k8s_cluster
+  become: true
+  roles:
+    - k8s_nodes
+
+- name: Initialize first Kubernetes Control Plane node (k8s-cp-01)
+  hosts: k8s-cp-01.lab.rm.se
+  become: true
+  tasks:
+    - name: Check if cluster is already initialized
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: k8s_admin_conf
+
+    - name: Run kubeadm init with VIP endpoint and without kube-proxy (Cilium replaces it)
+      ansible.builtin.command:
+        cmd: >
+          kubeadm init
+          --control-plane-endpoint="{{ vip_k8s_api }}:6443"
+          --upload-certs
+          --pod-network-cidr="10.244.0.0/16"
+          --service-cidr="10.96.0.0/12"
+          --skip-phases=addon/kube-proxy
+          --apiserver-cert-extra-sans="k8s-api.{{ lab_domain }},{{ vip_k8s_api }},192.168.77.241,192.168.77.242,192.168.77.243"
+      when: not k8s_admin_conf.stat.exists
+      register: kubeadm_init_out
+      changed_when: true
+
+    - name: Re-upload certs and get fresh join command
+      ansible.builtin.command:
+        cmd: kubeadm init phase upload-certs --upload-certs
+      register: upload_certs_out
+      changed_when: false
+
+    - name: Generate worker join command
+      ansible.builtin.command:
+        cmd: kubeadm token create --print-join-command
+      register: join_cmd_raw
+      changed_when: false
+
+    - name: Set join facts for additional control planes and workers
+      ansible.builtin.set_fact:
+        k8s_cert_key: "{{ upload_certs_out.stdout_lines[-1] | trim }}"
+        k8s_worker_join_cmd: "{{ join_cmd_raw.stdout | trim }}"
+        k8s_cp_join_cmd: "{{ join_cmd_raw.stdout | trim }} --control-plane --certificate-key {{ upload_certs_out.stdout_lines[-1] | trim }}"
+
+    - name: Fetch /etc/kubernetes/admin.conf to mgmt-01 secrets
+      ansible.builtin.fetch:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ playbook_dir }}/../../../secrets/kubeconfig"
+        flat: true
+
+- name: Join remaining Control Plane nodes (k8s-cp-02, k8s-cp-03)
+  hosts: k8s_control_plane:!k8s-cp-01.lab.rm.se
+  become: true
+  serial: 1
+  tasks:
+    - name: Check if control plane node already joined
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: cp_joined
+
+    - name: Join control plane node
+      ansible.builtin.command:
+        cmd: "{{ hostvars['k8s-cp-01.lab.rm.se']['k8s_cp_join_cmd'] }}"
+      when: not cp_joined.stat.exists
+      changed_when: true
+
+- name: Join Worker nodes (k8s-w-01..03)
+  hosts: k8s_workers
+  become: true
+  tasks:
+    - name: Check if worker node already joined
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: w_joined
+
+    - name: Join worker node
+      ansible.builtin.command:
+        cmd: "{{ hostvars['k8s-cp-01.lab.rm.se']['k8s_worker_join_cmd'] }}"
+      when: not w_joined.stat.exists
+      changed_when: true
+
+- name: Tune control-plane etcd and apiserver probes for shared HDD storage stability
+  hosts: k8s_control_plane
+  become: true
+  serial: 1
+  tasks:
+    - name: Persist etcd election/heartbeat timeouts and apiserver livenessProbe threshold
+      ansible.builtin.shell: |
+        python3 - <<'PY'
+        import yaml
+
+        changed = False
+        etcd_path = "/etc/kubernetes/manifests/etcd.yaml"
+        with open(etcd_path) as f:
+            etcd = yaml.safe_load(f)
+        cmd = etcd["spec"]["containers"][0]["command"]
+        for flag in ("--heartbeat-interval=500", "--election-timeout=5000"):
+            prefix = flag.split("=")[0] + "="
+            cmd_new = [c for c in cmd if not c.startswith(prefix)]
+            if flag not in cmd:
+                cmd_new.append(flag)
+                changed = True
+            cmd = cmd_new
+        etcd["spec"]["containers"][0]["command"] = cmd
+        if changed:
+            with open(etcd_path, "w") as f:
+                yaml.safe_dump(etcd, f, sort_keys=False)
+
+        api_path = "/etc/kubernetes/manifests/kube-apiserver.yaml"
+        with open(api_path) as f:
+            api = yaml.safe_load(f)
+        lp = api["spec"]["containers"][0].get("livenessProbe", {})
+        if lp.get("failureThreshold", 8) < 15:
+            lp["failureThreshold"] = 15
+            api["spec"]["containers"][0]["livenessProbe"] = lp
+            with open(api_path, "w") as f:
+                yaml.safe_dump(api, f, sort_keys=False)
+            changed = True
+
+        if changed:
+            print("CHANGED")
+        PY
+      register: cp_tune
+      changed_when: "'CHANGED' in cp_tune.stdout"

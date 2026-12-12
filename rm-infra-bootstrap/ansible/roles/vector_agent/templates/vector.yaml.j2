@@ -1,0 +1,33 @@
+data_dir: /var/lib/vector
+
+sources:
+  journald_logs:
+    type: journald
+    since_now: true
+
+transforms:
+  normalize_journald:
+    type: remap
+    inputs:
+      - journald_logs
+    source: |
+      .host = "{{ inventory_hostname }}"
+      .unit = ._SYSTEMD_UNIT || .SYSLOG_IDENTIFIER || "kernel"
+      .level = if .PRIORITY == "3" { "error" } else if .PRIORITY == "4" { "warn" } else { "info" }
+      .timestamp = format_timestamp!(.timestamp, format: "%+")
+
+sinks:
+  victorialogs_out:
+    type: http
+    inputs:
+      - normalize_journald
+    uri: "http://{{ obs_ip }}:9428/insert/jsonline?_stream_fields=host,unit&_msg_field=message&_time_field=timestamp"
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: gzip
+    buffer:
+      type: disk
+      max_size: 268435488
+      when_full: drop_newest

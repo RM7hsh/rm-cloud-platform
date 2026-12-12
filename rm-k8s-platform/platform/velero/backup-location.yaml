@@ -1,0 +1,16 @@
+# Manual-only Velero BackupStorageLocation (Rook-Ceph RGW S3)
+# Triggered explicitly via: velero backup create <name> --wait (or labctl backup <name>)
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+metadata:
+  name: default
+  namespace: velero
+spec:
+  provider: aws
+  objectStorage:
+    bucket: velero-backups
+  config:
+    region: us-east-1
+    s3ForcePathStyle: "true"
+    s3Url: http://rook-ceph-rgw-rm-objectstore.rook-ceph.svc:80
+    insecureSkipTLSVerify: "true"

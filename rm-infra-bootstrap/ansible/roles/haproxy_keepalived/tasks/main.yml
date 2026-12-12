@@ -1,0 +1,64 @@
+---
+- name: Install HAProxy, Keepalived and keepalived check tools
+  ansible.builtin.apt:
+    name:
+      - haproxy
+      - keepalived
+      - psmisc
+    state: present
+    lock_timeout: 120
+
+- name: Ensure HAProxy SSL certs directory exists
+  ansible.builtin.file:
+    path: /etc/haproxy/certs
+    state: directory
+    owner: root
+    group: haproxy
+    mode: "0750"
+
+- name: Generate temporary bootstrap self-signed cert if OpenBao cert is not yet issued
+  ansible.builtin.command:
+    cmd: >
+      openssl req -x509 -nodes -newkey rsa:2048 -days 30
+      -keyout /tmp/bootstrap.key -out /tmp/bootstrap.crt
+      -subj "/CN=*.{{ lab_domain }}"
+      -addext "subjectAltName=DNS:*.{{ lab_domain }},DNS:{{ lab_domain }}"
+    creates: /etc/haproxy/certs/lab.rm.se.pem
+  register: bootstrap_cert
+
+- name: Combine bootstrap key and cert into HAProxy PEM
+  ansible.builtin.shell: |
+    cat /tmp/bootstrap.crt /tmp/bootstrap.key > /etc/haproxy/certs/lab.rm.se.pem
+    chmod 640 /etc/haproxy/certs/lab.rm.se.pem
+    chown root:haproxy /etc/haproxy/certs/lab.rm.se.pem
+    rm -f /tmp/bootstrap.crt /tmp/bootstrap.key
+  when: bootstrap_cert.changed
+  changed_when: true
+
+- name: Deploy Keepalived configuration (VRRP VIPs .232 and .235)
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart keepalived
+
+- name: Deploy HAProxy configuration with validation
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    validate: /usr/sbin/haproxy -c -f %s
+  notify: Reload haproxy
+
+- name: Ensure keepalived and haproxy are enabled and started
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop:
+    - keepalived
+    - haproxy

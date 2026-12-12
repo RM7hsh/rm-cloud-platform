@@ -1,0 +1,8 @@
+# Copy or pass via TF_VAR_* environment variables (never commit real tokens!)
+pve5_endpoint = "https://192.168.7.5:8006/"
+pve6_endpoint = "https://192.168.7.6:8006/"
+# pve5_api_token = "opentofu@pve!iac=..."
+# pve6_api_token = "opentofu@pve!iac=..."
+ssh_public_keys = [
+  "ssh-ed25519 AAAA... user@mgmt-01"
+]

@@ -1,0 +1,25 @@
+configs:
+  params:
+    server.insecure: true
+  cm:
+    url: https://argocd.lab.rm.se
+    oidc.config: |
+      name: Keycloak
+      issuer: https://auth.lab.rm.se/realms/rm-cloud
+      clientID: argocd
+      clientSecret: $oidc.keycloak.clientSecret
+      requestedScopes: ["openid", "profile", "email", "groups"]
+  rbac:
+    policy.csv: |
+      g, platform-admins, role:admin
+      g, sre-readonly, role:readonly
+redis:
+  image:
+    repository: mirror.gcr.io/library/redis
+    tag: "7.4.2-alpine"
+server:
+  replicas: 2
+controller:
+  replicas: 1
+repoServer:
+  replicas: 2

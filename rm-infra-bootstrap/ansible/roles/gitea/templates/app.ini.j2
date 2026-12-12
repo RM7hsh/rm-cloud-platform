@@ -1,0 +1,51 @@
+APP_NAME = RM Cloud Git
+RUN_USER = git
+RUN_MODE = prod
+
+[database]
+DB_TYPE  = postgres
+HOST     = 127.0.0.1:5432
+NAME     = gitea
+USER     = gitea
+PASSWD   = {{ gitea_db_password | default('GiteaDbPass2026!') }}
+SSL_MODE = disable
+
+[repository]
+ROOT = /var/lib/gitea/data/gitea-repositories
+
+[server]
+PROTOCOL         = http
+DOMAIN           = {{ gitea_fqdn }}
+HTTP_ADDR        = 0.0.0.0
+HTTP_PORT        = 3000
+ROOT_URL         = https://{{ gitea_fqdn }}/
+SSH_DOMAIN       = {{ gitea_fqdn }}
+SSH_PORT         = 22
+START_SSH_SERVER = false
+LFS_START_SERVER = true
+
+[service]
+DISABLE_REGISTRATION              = false
+REQUIRE_SIGNIN_VIEW               = false
+ENABLE_NOTIFY_MAIL                = false
+ALLOW_ONLY_EXTERNAL_REGISTRATION  = false
+
+[actions]
+ENABLED = true
+DEFAULT_ACTIONS_URL = https://github.com
+
+[packages]
+ENABLED = true
+
+[security]
+INSTALL_LOCK   = true
+SECRET_KEY     = {{ gitea_secret_key | default('RmCloudGiteaSecretKey2026ChangeMe!') }}
+INTERNAL_TOKEN = {{ gitea_internal_token | default('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.rmcloud') }}
+
+[metrics]
+ENABLED = true
+
+[log]
+MODE      = file
+LEVEL     = info
+ROOT_PATH = /var/lib/gitea/log

@@ -1,0 +1,21 @@
+{{ lab_domain }}:53 {
+    log
+    errors
+    hosts /etc/coredns/lab.hosts {
+        fallthrough
+    }
+    etcd {{ lab_domain }} {
+        path /skydns
+        endpoint http://127.0.0.1:2379
+        fallthrough
+    }
+    prometheus 0.0.0.0:9153
+    cache 30
+}
+
+.:53 {
+    errors
+    forward . 8.8.8.8 1.1.1.1
+    cache 60
+    prometheus 0.0.0.0:9153
+}
