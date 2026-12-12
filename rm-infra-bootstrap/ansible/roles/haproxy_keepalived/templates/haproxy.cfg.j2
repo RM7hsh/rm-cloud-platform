@@ -39,10 +39,11 @@ frontend k8s_apiserver_fe
 backend k8s_apiserver_be
     mode tcp
     option httpchk
-    http-check send meth GET uri /readyz
+    http-check send meth GET uri /readyz?exclude=etcd&exclude=etcd-readiness
     http-check expect status 200
     balance roundrobin
-    default-server inter 3s downinter 5s rise 2 fall 2 slowstart 60s maxconn 512
+    timeout check 5s
+    default-server inter 5s downinter 5s rise 2 fall 3 slowstart 60s maxconn 512
 {% for host in groups['k8s_control_plane'] %}
     server {{ host }} {{ hostvars[host]['ansible_host'] }}:6443 check check-ssl verify none
 {% endfor %}

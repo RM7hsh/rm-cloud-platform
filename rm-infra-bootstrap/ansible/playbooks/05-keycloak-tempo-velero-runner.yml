@@ -120,6 +120,9 @@
           --namespace observability \
           --set mode=deployment \
           --set image.repository=otel/opentelemetry-collector-contrib \
+          --set "config.exporters.otlp_grpc/tempo.endpoint=tempo.observability.svc.cluster.local:4317" \
+          --set "config.exporters.otlp_grpc/tempo.tls.insecure=true" \
+          --set "config.service.pipelines.traces.exporters={otlp_grpc/tempo,debug}" \
           --wait --timeout 10m
       args:
         executable: /bin/bash

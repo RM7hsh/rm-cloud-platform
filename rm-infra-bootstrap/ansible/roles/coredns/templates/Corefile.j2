@@ -13,6 +13,17 @@
     cache 30
 }
 
+rm.se:53 {
+    log
+    errors
+    hosts /etc/coredns/rm.hosts {
+        fallthrough
+    }
+    forward . 8.8.8.8 1.1.1.1
+    cache 30
+    prometheus 0.0.0.0:9153
+}
+
 .:53 {
     errors
     forward . 8.8.8.8 1.1.1.1

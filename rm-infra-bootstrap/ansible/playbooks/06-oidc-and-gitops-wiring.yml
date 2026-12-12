@@ -271,6 +271,7 @@
       loop:
         - { src: "{{ playbook_dir }}/../roles/coredns/templates/Corefile.j2", dest: "/etc/coredns/Corefile" }
         - { src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2", dest: "/etc/coredns/lab.hosts" }
+        - { src: "{{ playbook_dir }}/../roles/coredns/templates/rm.hosts.j2", dest: "/etc/coredns/rm.hosts" }
       when: "'core_infra' in group_names"
       notify: Restart coredns
 

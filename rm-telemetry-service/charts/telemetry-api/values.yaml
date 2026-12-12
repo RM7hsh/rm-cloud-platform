@@ -16,7 +16,7 @@ gateway:
   gatewayNamespace: "gateway-system"
 
 env:
-  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability.svc.cluster.local:4318"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector-opentelemetry-collector.observability.svc.cluster.local:4318"
   REDIS_ADDR: "valkey.telemetry.svc.cluster.local:6379"
 
 secretRef:

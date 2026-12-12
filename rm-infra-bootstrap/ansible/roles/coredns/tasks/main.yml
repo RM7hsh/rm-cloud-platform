@@ -97,6 +97,7 @@
   loop:
     - { src: "Corefile.j2", dest: "/etc/coredns/Corefile" }
     - { src: "lab.hosts.j2", dest: "/etc/coredns/lab.hosts" }
+    - { src: "rm.hosts.j2", dest: "/etc/coredns/rm.hosts" }
   notify: Restart coredns
 
 - name: Deploy CoreDNS systemd unit

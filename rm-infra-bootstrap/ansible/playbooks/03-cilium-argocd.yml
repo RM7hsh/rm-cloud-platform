@@ -43,6 +43,52 @@
         cmd: kubectl wait --for=condition=Ready nodes --all --timeout=180s
       changed_when: false
 
+    - name: Configure CoreDNS split-horizon forwarding for {{ lab_domain }} to CoreDNS ({{ core_dns_ip | default('192.168.77.236') }})
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: coredns
+          namespace: kube-system
+        data:
+          Corefile: |
+            {{ lab_domain }}:53 {
+                errors
+                cache 30
+                forward . 192.168.77.236
+            }
+            .:53 {
+                errors
+                health {
+                   lameduck 5s
+                }
+                ready
+                kubernetes cluster.local in-addr.arpa ip6.arpa {
+                   pods insecure
+                   fallthrough in-addr.arpa ip6.arpa
+                   ttl 30
+                }
+                prometheus :9153
+                forward . /etc/resolv.conf {
+                   max_concurrent 1000
+                }
+                cache 30 {
+                   disable success cluster.local
+                   disable denial cluster.local
+                }
+                loop
+                reload
+                loadbalance
+            }
+        EOF
+        kubectl -n kube-system rollout restart deployment/coredns
+        kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+      args:
+        executable: /bin/bash
+      changed_when: true
+
     - name: Create gateway-system namespace and apply Cilium L2 Pool & Gateway
       ansible.builtin.shell: |
         set -euo pipefail
