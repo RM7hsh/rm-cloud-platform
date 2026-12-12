@@ -65,6 +65,26 @@
   failed_when: false
   notify: Restart containerd
 
+- name: Ensure /etc/containerd/certs.d/docker.io directory exists
+  ansible.builtin.file:
+    path: /etc/containerd/certs.d/docker.io
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Configure Docker Hub pull-through mirror pointing to NORA ({{ nora_fqdn }})
+  ansible.builtin.copy:
+    dest: /etc/containerd/certs.d/docker.io/hosts.toml
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      server = "https://registry-1.docker.io"
+
+      [host."https://{{ nora_fqdn }}"]
+        capabilities = ["pull", "resolve"]
+
 - name: Ensure containerd service is enabled and running
   ansible.builtin.systemd:
     name: containerd

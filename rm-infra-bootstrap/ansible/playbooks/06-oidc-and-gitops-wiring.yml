@@ -29,7 +29,7 @@
     root_dir: "{{ playbook_dir }}/../../.."
     oidc_secrets_file: "{{ playbook_dir }}/../../../secrets/oidc.env"
     keycloak_admin_user: "admin"
-    keycloak_admin_pass: "RmCloudKeycloak2026!"
+    keycloak_admin_pass: "{{ keycloak_admin_password | default(lookup('env', 'KEYCLOAK_ADMIN_PASSWORD') | default('CHANGE_ME_KEYCLOAK_ADMIN', true)) }}"
     realm_name: "rm-cloud"
   environment:
     KUBECONFIG: "{{ kubeconfig_path }}"
@@ -53,7 +53,7 @@
         GRAFANA_OIDC_SECRET=$(openssl rand -hex 24)
         GITEA_OIDC_SECRET=$(openssl rand -hex 24)
         SRE_USER=rm-sre
-        SRE_PASSWORD=RmCloudSre2026!
+        SRE_PASSWORD=$(openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16)
         EOF
           chmod 600 "{{ oidc_secrets_file }}"
           echo "CREATED"

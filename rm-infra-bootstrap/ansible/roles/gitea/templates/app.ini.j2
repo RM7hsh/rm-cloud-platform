@@ -7,7 +7,7 @@ DB_TYPE  = postgres
 HOST     = 127.0.0.1:5432
 NAME     = gitea
 USER     = gitea
-PASSWD   = {{ gitea_db_password | default('GiteaDbPass2026!') }}
+PASSWD   = {{ gitea_db_password | default('CHANGE_ME_DB_PASS') }}
 SSL_MODE = disable
 
 [repository]
@@ -39,8 +39,8 @@ ENABLED = true
 
 [security]
 INSTALL_LOCK   = true
-SECRET_KEY     = {{ gitea_secret_key | default('RmCloudGiteaSecretKey2026ChangeMe!') }}
-INTERNAL_TOKEN = {{ gitea_internal_token | default('eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.rmcloud') }}
+SECRET_KEY     = {{ gitea_secret_key | default('CHANGE_ME_GITEA_SECRET_KEY') }}
+INTERNAL_TOKEN = {{ gitea_internal_token | default('CHANGE_ME_GITEA_INTERNAL_TOKEN') }}
 
 [metrics]
 ENABLED = true

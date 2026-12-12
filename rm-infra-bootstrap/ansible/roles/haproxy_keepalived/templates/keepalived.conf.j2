@@ -21,7 +21,7 @@ vrrp_instance VI_RM_CLOUD {
 
     authentication {
         auth_type PASS
-        auth_pass RmCloud77
+        auth_pass {{ vrrp_auth_pass | default('CHANGE8C') }}
     }
 
     virtual_ipaddress {

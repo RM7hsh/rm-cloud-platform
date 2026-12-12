@@ -161,7 +161,7 @@
                     - name: KC_BOOTSTRAP_ADMIN_USERNAME
                       value: "admin"
                     - name: KC_BOOTSTRAP_ADMIN_PASSWORD
-                      value: "RmCloudKeycloak2026!"
+                      value: "{{ keycloak_admin_password | default(lookup('env', 'KEYCLOAK_ADMIN_PASSWORD') | default('CHANGE_ME_KEYCLOAK_ADMIN', true)) }}"
                     - name: KC_HOSTNAME
                       value: "https://auth.lab.rm.se"
                   ports:

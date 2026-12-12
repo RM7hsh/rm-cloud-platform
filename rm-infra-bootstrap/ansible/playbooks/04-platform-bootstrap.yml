@@ -192,7 +192,7 @@
           /usr/local/bin/gitea admin user create \
             --config /etc/gitea/app.ini \
             --username rm-admin \
-            --password '{{ gitea_admin_password | default("RmCloudGit2026!") }}' \
+            --password '{{ gitea_admin_password | default(lookup("env", "GITEA_PASSWORD") | default("CHANGE_ME_GITEA_PASS", true)) }}' \
             --email admin@lab.rm.se \
             --admin --must-change-password=false
           echo "CREATED"
@@ -229,7 +229,7 @@
         content: |
           GITEA_URL=https://{{ gitea_fqdn }}
           GITEA_USER=rm-admin
-          GITEA_PASSWORD={{ gitea_admin_password | default('RmCloudGit2026!') }}
+          GITEA_PASSWORD={{ gitea_admin_password | default(lookup('env', 'GITEA_PASSWORD') | default('CHANGE_ME_GITEA_PASS', true)) }}
           GITEA_TOKEN={{ gitea_token_out.stdout_lines[-1] | trim }}
         dest: "{{ playbook_dir }}/../../../secrets/gitea.env"
         mode: "0600"

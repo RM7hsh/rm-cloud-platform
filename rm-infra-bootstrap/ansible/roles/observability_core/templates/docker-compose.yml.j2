@@ -75,7 +75,7 @@ services:
     environment:
       GF_SERVER_ROOT_URL: "https://{{ grafana_fqdn }}"
       GF_SECURITY_ADMIN_USER: "admin"
-      GF_SECURITY_ADMIN_PASSWORD: "{{ grafana_admin_password | default('RmCloudGrafana2026!') }}"
+      GF_SECURITY_ADMIN_PASSWORD: "{{ grafana_admin_password | default('CHANGE_ME_GRAFANA_PASS') }}"
       GF_INSTALL_PLUGINS: "victoriametrics-logs-datasource"
 {% if grafana_oidc_secret is defined and grafana_oidc_secret | length > 0 %}
       GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
