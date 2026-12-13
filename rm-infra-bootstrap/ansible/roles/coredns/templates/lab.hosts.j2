@@ -13,4 +13,4 @@
 {% for host in groups['k8s_cluster'] %}
 {{ hostvars[host]['ansible_host'] }} {{ host }}
 {% endfor %}
-{{ vip_ingress }} {{ argocd_fqdn }} {{ keycloak_fqdn }} {{ hubble_fqdn }} {{ s3_fqdn }} api.{{ lab_domain }} tempo.{{ lab_domain }} {{ podinfo_fqdn }}
+{{ vip_ingress }} {{ argocd_fqdn }} {{ keycloak_fqdn }} {{ hubble_fqdn }} {{ s3_fqdn }} api.{{ lab_domain }} tempo.{{ lab_domain }} {{ podinfo_fqdn }} hub.{{ lab_domain }}

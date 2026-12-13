@@ -1,4 +1,9 @@
 ---
+- name: Restart Docker on obs-01
+  ansible.builtin.systemd:
+    name: docker
+    state: restarted
+
 - name: Restart observability stack
   ansible.builtin.command:
     cmd: docker compose -f /opt/observability/docker-compose.yml up -d --force-recreate

@@ -377,7 +377,7 @@
         - { section: "oauth2_client", option: "USERNAME", value: "preferred_username" }
         - { section: "oauth2_client", option: "OPENID_CONNECT_SCOPES", value: "openid profile email" }
         - { section: "oauth2_client", option: "UPDATE_AVATAR", value: "false" }
-        - { section: "actions", option: "DEFAULT_ACTIONS_URL", value: "github" }
+        - { section: "actions", option: "DEFAULT_ACTIONS_URL", value: "self" }
         - { section: "security", option: "LOGIN_REMEMBER_DAYS", value: "7" }
       when: "'gitea_server' in group_names"
       notify: Restart gitea

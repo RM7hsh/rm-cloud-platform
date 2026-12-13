@@ -3,7 +3,9 @@
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG NODE_VERSION=v20.19.0
+ARG APT_PROXY=""
+ARG NORA_HOST="http://192.168.77.237:4000"
+ARG NODE_VERSION=v22.22.2
 ARG GO_VERSION=1.27.5
 ARG HELM_VERSION=v3.22.1
 ARG KUBECTL_VERSION=v1.37.4
@@ -18,7 +20,10 @@ ARG HADOLINT_VERSION=v2.16.1
 ARG YQ_VERSION=v4.55.1
 ARG CRANE_VERSION=0.22.1
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ -n "${APT_PROXY}" ]; then \
+      echo "Acquire::http::Proxy \"${APT_PROXY}\"; Acquire::https::Proxy \"${APT_PROXY}\";" > /etc/apt/apt.conf.d/02proxy; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     wget \
@@ -32,7 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     python3-venv \
     build-essential \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/02proxy
 
 # Trust RM Cloud internal Root CA across OpenSSL, Node.js, Python, Go, and container registries
 COPY rm-cloud-root-ca.crt /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
@@ -41,6 +46,10 @@ RUN update-ca-certificates
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    GOPROXY="${NORA_HOST}/go,direct" \
+    PIP_INDEX_URL="${NORA_HOST}/simple/" \
+    PIP_TRUSTED_HOST="192.168.77.237" \
+    NPM_CONFIG_REGISTRY="${NORA_HOST}/npm" \
     GOPATH=/go \
     GOMODCACHE=/go/pkg/mod \
     GOCACHE=/tmp/gocache \
@@ -48,7 +57,12 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
 
 # Node.js 20 LTS (required for Gitea/GitHub JS Actions like actions/checkout, setup-go)
 RUN curl -fsSL "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-x64.tar.xz" \
-    | tar -xJ --strip-components=1 -C /usr/local
+    | tar -xJ --strip-components=1 -C /usr/local \
+    && mkdir -p /tmp/npm-new \
+    && npm install --prefix /tmp/npm-new --no-audit --no-fund --no-save npm@latest \
+    && rm -rf /usr/local/lib/node_modules/npm \
+    && mv /tmp/npm-new/node_modules/npm /usr/local/lib/node_modules/npm \
+    && rm -rf /tmp/npm-new /root/.npm
 
 # Go toolchain + govulncheck
 RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
@@ -56,7 +70,8 @@ RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
     && mkdir -p /go/bin /go/pkg/mod /tmp/gocache \
     && chmod -R 0777 /go /tmp/gocache \
     && go install golang.org/x/vuln/cmd/govulncheck@latest \
-    && mv /go/bin/govulncheck /usr/local/bin/govulncheck
+    && mv /go/bin/govulncheck /usr/local/bin/govulncheck \
+    && rm -rf /go/pkg/mod/* /tmp/gocache/*
 
 # Ansible Core + Ansible Lint (isolated venv, exposed globally on PATH)
 RUN python3 -m venv /opt/ansible-venv \
@@ -76,8 +91,9 @@ RUN curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kub
        | tar -xz -C /usr/local/bin crane
 
 # DevSecOps Toolchain: Gitleaks, Gosec, Hadolint, Trivy, Syft, Cosign, Ko
-RUN curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-       | tar -xz -C /usr/local/bin gitleaks \
+RUN go install "github.com/zricethezav/gitleaks/v8@v${GITLEAKS_VERSION}" \
+    && mv /go/bin/gitleaks /usr/local/bin/gitleaks \
+    && rm -rf /go/pkg/mod/* /tmp/gocache/* \
     && curl -fsSL "https://github.com/securego/gosec/releases/download/v${GOSEC_VERSION}/gosec_${GOSEC_VERSION}_linux_amd64.tar.gz" \
        | tar -xz -C /usr/local/bin gosec \
     && curl -fsSL "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-linux-x86_64" -o /usr/local/bin/hadolint \

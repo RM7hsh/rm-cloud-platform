@@ -191,7 +191,7 @@
         GROUPS_SCOPE_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes" | jq -r '.[] | select(.name=="groups") | .id')
 
         declare -A GRP_IDS
-        for grp in platform-admins engineers developers juniors sre-readonly; do
+        for grp in platform-admins engineers developers pm juniors sre-readonly; do
           gid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=${grp}" | jq -r ".[] | select(.name==\"${grp}\") | .id // empty")
           if [ -z "${gid}" ]; then
             curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
@@ -228,6 +228,7 @@
         ensure_user_groups "${SRE_USER}"    "${SRE_PASSWORD}"    "sre@lab.rm.se"    "RM"        "SRE"        "platform-admins,engineers"
         ensure_user_groups "${RM_ENG_USER}" "${RM_ENG_PASSWORD}" "rm-eng@lab.rm.se" "Lead"      "Engineer"   "engineers"
         ensure_user_groups "${RM_DEV_USER}" "${RM_DEV_PASSWORD}" "rm-dev@lab.rm.se" "App"       "Developer"  "developers"
+        ensure_user_groups "${RM_PM_USER:-rm-pm}" "${RM_PM_PASSWORD:-RmCloudPm2026!}" "rm-pm@lab.rm.se" "Project" "Manager" "pm"
         ensure_user_groups "${RM_JR_USER}"  "${RM_JR_PASSWORD}"  "rm-jr@lab.rm.se"  "Junior"    "Specialist" "juniors"
 
         # Register BookStack OIDC client
@@ -317,6 +318,7 @@
         ensure_org "platform-ops"    "limited" "Engineers only: IaC, K8s GitOps & locked core Ansible roles"
         ensure_org "monitoring-ops"  "limited" "Declarative Monitoring-as-Code (targets only; depends on read-only ansible-core-roles)"
         ensure_org "ci-pipelines"    "public"  "Shared reusable DevSecOps CI/CD workflows (write=Engineers, read=All)"
+        ensure_org "base"            "public"  "Curated hardened Base Container Registry & Dockerfiles (write=Engineers, read=All)"
         ensure_org "app-dev"         "limited" "Application services (per-repo RBAC, PR + CI gates, protected main)"
         ensure_org "juniors-sandbox" "limited" "Onboarding & lab exercises for Junior specialists"
 
@@ -383,9 +385,12 @@
         ensure_repo_push "app-dev"         "rm-telemetry-service" true  "{{ root_dir }}/rm-telemetry-service"
         ensure_repo_push "rm-cloud"        "rm-telemetry-service" false "{{ root_dir }}/rm-telemetry-service"
         ensure_repo_push "juniors-sandbox" "training-labs"        true  ""
+        for bimg in alpine ubuntu nginx distroless-static golang python devsecops-runner; do
+          ensure_repo_push "base" "${bimg}" false "{{ root_dir }}/rm-base-images/${bimg}"
+        done
 
         # Engineers team -> owner/admin on all orgs
-        for org in platform-ops monitoring-ops ci-pipelines app-dev juniors-sandbox; do
+        for org in platform-ops monitoring-ops ci-pipelines base app-dev juniors-sandbox; do
           T_ENG=$(ensure_team "${org}" "engineers" "admin" true true)
           add_member "${T_ENG}" "${RM7_USER}"
           add_member "${T_ENG}" "${SRE_USER}"
@@ -406,11 +411,16 @@
         add_member "${T_MON_JR}" "${RM_JR_USER}"
         bind_team_repo "${T_MON_JR}" "monitoring-ops" "infra-monitoring"
 
-        # 3) ci-pipelines: developers & juniors get READ-ONLY (cannot alter shared security gates)
+        # 3) ci-pipelines & base: developers & juniors get READ-ONLY (cannot alter shared security gates or base images)
         T_CI_DEV=$(ensure_team "ci-pipelines" "developers" "read" false true)
         add_member "${T_CI_DEV}" "${RM_DEV_USER}"
         T_CI_JR=$(ensure_team "ci-pipelines" "juniors" "read" false true)
         add_member "${T_CI_JR}" "${RM_JR_USER}"
+
+        T_BASE_DEV=$(ensure_team "base" "developers" "read" false true)
+        add_member "${T_BASE_DEV}" "${RM_DEV_USER}"
+        T_BASE_JR=$(ensure_team "base" "juniors" "read" false true)
+        add_member "${T_BASE_JR}" "${RM_JR_USER}"
 
         # 4) app-dev: strict per-repo team scoping
         T_TEL_DEV=$(ensure_team "app-dev" "telemetry-devs" "write" false false)

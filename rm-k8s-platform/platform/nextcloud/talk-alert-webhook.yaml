@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: talk-alert-webhook
+  namespace: nextcloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: talk-alert-webhook
+  template:
+    metadata:
+      labels:
+        app: talk-alert-webhook
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: webhook
+          image: git.lab.rm.se/rm-cloud/talk-alert-webhook:1.0
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: talk-alert-webhook-secret
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: talk-alert-webhook
+  namespace: nextcloud
+  annotations:
+    lbipam.cilium.io/ips: "192.168.77.192"
+spec:
+  type: LoadBalancer
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+  selector:
+    app: talk-alert-webhook

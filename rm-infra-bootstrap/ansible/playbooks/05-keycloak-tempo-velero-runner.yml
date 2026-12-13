@@ -460,6 +460,8 @@
             name: gitea-runner
             namespace: cicd
         EOF
+        kubectl -n cicd create configmap rm-cloud-ca \
+          --from-file=rm-cloud-root-ca.crt="{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt" --dry-run=client -o yaml | kubectl apply -f -
         kubectl -n cicd create secret generic gitea-runner-secret \
           --from-literal=token="${RUNNER_TOKEN}" --dry-run=client -o yaml | kubectl apply -f -
         kubectl apply -f "{{ k8s_platform_dir }}/platform/gitea-runner/runner-deployment.yaml"

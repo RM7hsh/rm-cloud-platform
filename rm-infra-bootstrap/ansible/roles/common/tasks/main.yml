@@ -73,9 +73,9 @@
   failed_when: false
   when: ansible_os_family == "Debian"
 
-- name: Check if local apt-cacher-ng (192.168.77.61:3142) is reachable
+- name: Check if local apt-cacher-ng on nora-01 ({{ nora_ip }}:3142) is reachable
   ansible.builtin.wait_for:
-    host: 192.168.77.61
+    host: "{{ nora_ip }}"
     port: 3142
     timeout: 2
   register: apt_proxy_check
@@ -87,6 +87,8 @@
     content: |
       Acquire::http::Proxy "{{ apt_cacher_proxy }}";
       Acquire::https::Proxy "DIRECT";
+      Acquire::http::Timeout "30";
+      Acquire::https::Timeout "30";
     owner: root
     group: root
     mode: "0644"
@@ -151,11 +153,12 @@
     marker: "# {mark} ANSIBLE MANAGED RM-CLOUD-PLATFORM"
     block: |
       {{ vip_k8s_api }} k8s-api.{{ lab_domain }}
-      {{ vip_ingress }} auth.{{ lab_domain }} argocd.{{ lab_domain }} grafana.{{ lab_domain }} hubble.{{ lab_domain }} s3.{{ lab_domain }}
-      {{ openbao_ip }} {{ openbao_fqdn }} core-01.{{ lab_domain }}
-      {{ nora_ip }} {{ nora_fqdn }} nora-01.{{ lab_domain }}
-      {{ gitea_ip }} {{ gitea_fqdn }} git-01.{{ lab_domain }}
-      {{ obs_ip }} obs-01.{{ lab_domain }} vm.{{ lab_domain }} vlogs.{{ lab_domain }}
+      {{ vip_ingress }} {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }} {{ wiki_fqdn }} {{ ca_fqdn }} {{ hub_fqdn | default('hub.' + lab_domain) }} {{ argocd_fqdn }} {{ keycloak_fqdn }} {{ hubble_fqdn }} {{ s3_fqdn }} tempo.{{ lab_domain }} {{ podinfo_fqdn }} api.{{ lab_domain }}
+      {{ openbao_ip }} core-01.{{ lab_domain }}
+      {{ nora_ip }} nora-01.{{ lab_domain }}
+      {{ gitea_ip }} git-01.{{ lab_domain }}
+      {{ obs_ip }} obs-01.{{ lab_domain }}
+      {{ wiki_ip }} wiki-01.{{ lab_domain }}
 
 - name: Disable swap immediately if active
   ansible.builtin.command:

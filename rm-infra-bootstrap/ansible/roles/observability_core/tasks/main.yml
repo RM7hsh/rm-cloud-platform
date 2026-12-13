@@ -7,11 +7,26 @@
     state: present
     lock_timeout: 120
 
+- name: Configure Docker daemon NORA pull-through mirror on obs-01
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {
+        "registry-mirrors": ["https://nora.lab.rm.se"]
+      }
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Docker on obs-01
+
 - name: Ensure Docker is running
   ansible.builtin.systemd:
     name: docker
     state: started
     enabled: true
+
+- name: Flush handlers before Compose startup
+  ansible.builtin.meta: flush_handlers
 
 - name: Create Observability directories
   ansible.builtin.file:

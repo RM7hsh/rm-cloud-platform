@@ -37,7 +37,10 @@ jobs:
     name: DevSecOps SAST, Secrets, Vuln & Helm/IaC Gate
     runs-on: devsecops
     env:
-      GOPROXY: "http://192.168.77.237:4000/proxy/go,https://proxy.golang.org,direct"
+      GOPROXY: "http://192.168.77.237:4000/go,direct"
+      PIP_INDEX_URL: "http://192.168.77.237:4000/simple/"
+      PIP_TRUSTED_HOST: "192.168.77.237"
+      NPM_CONFIG_REGISTRY: "http://192.168.77.237:4000/npm"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,9 +79,9 @@ jobs:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: devsecops
     env:
-      GOPROXY: "http://192.168.77.237:4000/proxy/go,https://proxy.golang.org,direct"
+      GOPROXY: "http://192.168.77.237:4000/go,direct"
       KO_DOCKER_REPO: "${{ inputs.registry }}/${{ inputs.image_name }}"
-      KO_DEFAULTBASEIMAGE: "${{ inputs.registry }}/ci-pipelines/base-static:nonroot"
+      KO_DEFAULTBASEIMAGE: "${{ inputs.registry }}/base/distroless-static:latest"
     steps:
       - uses: actions/checkout@v4
 

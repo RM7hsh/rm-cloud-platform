@@ -133,6 +133,33 @@ def main():
 """
     upsert_page(b4, "10. Разбор ошибок логов, новые дашборды и матрица RBAC", logs_dash_md)
 
+    airgap_hub_md = """# 12. Air-Gapped NORA, Base Container Registry, Kyverno Enforce и Nextcloud Hub
+
+## 1. Единый кэширующий периметр NORA + APT-Cacher-NG (`nora-01`, `192.168.77.237`)
+- **OCI Pull-Through Cache (`https://nora.lab.rm.se` / `:4000`):** кэширует `docker.io`, `ghcr.io`, `quay.io`, `registry.k8s.io` и `gcr.io` для `containerd` 2.2.1 на всех K8s-нодах (`/etc/containerd/certs.d/*/hosts.toml`) и Docker на core VMs (`/etc/docker/daemon.json`).
+- **Артефакты языков и IaC:** Go (`/go/`), PyPI (`/simple/`), npm (`/npm/`), Terraform (`/terraform/`), Ansible (`/ansible/`).
+- **APT & Alpine APK Cache (`192.168.77.237:3142`):** кэширует `.deb` и `.apk` пакеты через `apt-cacher-ng` (HTTP через кэш, HTTPS `pkgs.k8s.io` — `DIRECT`).
+- **Локальные зеркала Gitea Actions (`DEFAULT_ACTIONS_URL = self`):** `actions/checkout` и `actions/setup-go` зеркалированы в `https://git.lab.rm.se/actions/*` с отключённым триггером собственных workflow.
+
+## 2. Организация `base` в Gitea Registry (`git.lab.rm.se/base/*`)
+- Каждый базовый контейнер вынесен в отдельный репозиторий (`base/alpine`, `base/ubuntu`, `base/nginx`, `base/distroless-static`, `base/golang`, `base/python`, `base/devsecops-runner`).
+- Все образы собираются единым reusable pipeline (`ci-pipelines/pipelines/.gitea/workflows/base-image-ci.yaml`):
+  `Gitleaks` -> `Hadolint` -> rootless `Kaniko` (`--registry-mirror=nora.lab.rm.se` + внутренний Root CA) -> `Syft` CycloneDX SBOM -> `Trivy CRITICAL` gate -> `Cosign` подпись и верификация.
+- **RBAC `base`:** `engineers` = Write/Admin (обновление и релизы через PR), `developers` & `juniors` = Read-Only.
+
+## 3. Kyverno Enforce, Velero DR и vmalert
+- **Kyverno `ValidatingPolicy/require-internal-registry` (`Deny`):** в прикладных неймспейсах (`podinfo`, `app-dev`, `nextcloud`, `telemetry`) разрешены только образы из `git.lab.rm.se/*` (кроме системных подов CNPG `cnpg.io/cluster`).
+- **Экономичный Velero Weekly Schedule (`rm-weekly-critical`):** `0 3 * * 0`, TTL `336h` (14 дней), манифесты критичных неймспейсов в Rook-Ceph RGW S3 (`velero-backups`).
+- **Мониторинг (`vmagent-k8s` + `vmalert`):** метрики Rook-Ceph (`ceph_health_status`), cert-manager, Velero, NORA и systemd-юнита `apt-cacher-ng.service`.
+
+## 4. Корпоративный портал общения и задач — Nextcloud Hub (`https://hub.lab.rm.se`)
+- **Стек:** Nextcloud 31 (`git.lab.rm.se/rm-cloud/nextcloud:31`), CloudNativePG HA (`nextcloud-pg` 2 реплики), Valkey (`git.lab.rm.se/rm-cloud/valkey:8.1`), Rook-Ceph PVC (`15Gi`), `HTTPRoute/nextcloud`.
+- **Модули и каналы:** Talk (`#infra-alerts`, `#ops-engineers`, `#dev-backend`, `#pm-projects`), Deck (`RM Cloud Platform Operations`), Calendar, Notes, Files.
+- **Keycloak SSO (`user_oidc`):** единый вход без саморегистрации, группы `engineers`, `developers`, `pm` (`rm-pm`), `juniors`.
+- **Alertmanager -> Talk Bridge (`192.168.77.192:8080/webhook`):** пересылает сработавшие и закрытые алерты из `obs-01` прямо в `#infra-alerts`.
+"""
+    upsert_page(b4, "12. Air-Gapped NORA, Base Registry, Kyverno Enforce и Nextcloud Hub", airgap_hub_md)
+
     b5 = ensure_book("Песочница для младших специалистов (Onboarding)", "Учебное пространство для Junior-специалистов: черновики, отчёты по лабораторным и первые PR.")
     upsert_page(b5, "Как работать в песочнице", "# Добро пожаловать в Песочницу!\n\nЗдесь младшие специалисты (`rm-jr`) могут создавать и редактировать учебные заметки, изучать курсы 1–3 и тренироваться с PR в репозитории `juniors-sandbox/training-labs`.\n\n- Прямой push в `main` репозиториев `app-dev` запрещён (только через Pull Request).\n- Доступ к `platform-ops` и секретам ограничен уровнем Engineers.")
 

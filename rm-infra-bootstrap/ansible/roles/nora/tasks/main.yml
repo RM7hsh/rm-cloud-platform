@@ -13,16 +13,19 @@
     state: started
     enabled: true
 
-- name: Create NORA configuration and storage directories
+- name: Create NORA configuration and storage directories (owned by nora uid 100:101)
   ansible.builtin.file:
-    path: "{{ item }}"
+    path: "{{ item.path }}"
     state: directory
-    owner: root
-    group: root
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
     mode: "0755"
+    recurse: "{{ item.recurse | default(false) }}"
   loop:
-    - /etc/nora
-    - /var/lib/nora/data
+    - { path: "/etc/nora", owner: "root", group: "root", recurse: false }
+    - { path: "/var/lib/nora/data", owner: "100", group: "101", recurse: true }
+    - { path: "/var/lib/nora/data/storage", owner: "100", group: "101", recurse: false }
+    - { path: "/var/lib/nora/data/tokens", owner: "100", group: "101", recurse: false }
 
 - name: Deploy NORA config.toml
   ansible.builtin.template:
@@ -66,3 +69,32 @@
     state: started
     enabled: true
     daemon_reload: true
+
+- name: Install native apt-cacher-ng on nora-01 for Air-Gapped APT caching (:3142)
+  ansible.builtin.apt:
+    name: apt-cacher-ng
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 120
+
+- name: Configure apt-cacher-ng to allow HTTPS pass-through and cache Ubuntu/Debian mirrors
+  ansible.builtin.copy:
+    dest: /etc/apt-cacher-ng/zz-rm-cloud.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      BindAddress: 0.0.0.0
+      Port: 3142
+      CacheDir: /var/cache/apt-cacher-ng
+      PassThroughPattern: .*
+      PfilePatternEx: ^.*(\.apk|\.rpm)$
+      VfilePatternEx: ^.*(APKINDEX\.tar\.gz|repomd\.xml)$
+  notify: Restart apt-cacher-ng
+
+- name: Ensure apt-cacher-ng is running and enabled
+  ansible.builtin.systemd:
+    name: apt-cacher-ng
+    state: started
+    enabled: true

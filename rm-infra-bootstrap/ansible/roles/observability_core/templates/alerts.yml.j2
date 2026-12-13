@@ -33,3 +33,39 @@ groups:
           summary: "HAProxy backend {{ '{{' }} $labels.proxy {{ '}}' }} has zero active servers"
           description: "All servers in backend {{ '{{' }} $labels.proxy {{ '}}' }} failed health checks."
           runbook_url: "https://{{ gitea_fqdn }}/rm-cloud/rm-cloud-platform/src/branch/main/docs/runbooks/haproxy-backend.md"
+
+      - alert: CephHealthNotOK
+        expr: ceph_health_status != 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rook-Ceph cluster health is degraded (status={{ '{{' }} $value {{ '}}' }})"
+          description: "ceph_health_status is non-zero (1=HEALTH_WARN, 2=HEALTH_ERR) for > 5 minutes."
+
+      - alert: CertificateExpiringSoon
+        expr: (certmanager_certificate_expiration_timestamp_seconds - time()) < 14 * 86400
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TLS certificate {{ '{{' }} $labels.namespace {{ '}}' }}/{{ '{{' }} $labels.name {{ '}}' }} expires in < 14 days"
+          description: "cert-manager certificate remaining lifetime dropped below 14 days."
+
+      - alert: VeleroBackupFailed
+        expr: increase(velero_backup_failure_total[24h]) > 0 or increase(velero_backup_partial_failure_total[24h]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Velero backup failure on schedule {{ '{{' }} $labels.schedule {{ '}}' }}"
+          description: "At least one Velero backup failed or partially failed in the last 24h."
+
+      - alert: NoraOrAptCacheDown
+        expr: up{job="nora"} == 0 or node_systemd_unit_state{name="apt-cacher-ng.service",state="active"} != 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Air-gap cache service down on {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "Either NORA (:4000) or apt-cacher-ng (:3142) on nora-01 is unreachable/inactive."

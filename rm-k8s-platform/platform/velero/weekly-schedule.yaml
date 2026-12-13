@@ -1,0 +1,19 @@
+apiVersion: velero.io/v1
+kind: Schedule
+metadata:
+  name: rm-weekly-critical
+  namespace: velero
+spec:
+  schedule: "0 3 * * 0"
+  template:
+    includedNamespaces:
+      - identity
+      - argocd
+      - telemetry
+      - podinfo
+      - cicd
+      - nextcloud
+    defaultVolumesToFsBackup: false
+    snapshotVolumes: false
+    ttl: "336h0m0s"
+    storageLocation: default

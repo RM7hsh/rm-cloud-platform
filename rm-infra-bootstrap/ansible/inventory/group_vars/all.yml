@@ -1,6 +1,6 @@
 ---
 lab_domain: "lab.rm.se"
-apt_cacher_proxy: "http://192.168.77.61:3142"
+apt_cacher_proxy: "http://192.168.77.237:3142"
 
 # Virtual IPs & Core Endpoints
 vip_k8s_api: "192.168.77.232"

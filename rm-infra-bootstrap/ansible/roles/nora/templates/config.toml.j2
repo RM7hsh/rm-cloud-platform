@@ -10,12 +10,55 @@ path = "/data/storage"
 [auth]
 enabled = false
 anonymous_read = true
+docker_anon_pull = true
+token_storage = "/data/tokens"
 
 [curation]
 mode = "audit"
-min_release_age = "3d"
+min_release_age = "1d"
 quarantine = "observe"
 
 [docker]
-proxies = "https://registry-1.docker.io"
+enabled = true
+proxy_timeout = 300
+read_timeout = 300
+metadata_ttl = 3600
+serve_stale = true
 default_action = "allow"
+
+[[docker.upstreams]]
+url = "https://registry-1.docker.io"
+
+[[docker.upstreams]]
+url = "https://ghcr.io"
+prefix = "ghcr"
+
+[[docker.upstreams]]
+url = "https://quay.io"
+prefix = "quay"
+
+[[docker.upstreams]]
+url = "https://registry.k8s.io"
+prefix = "k8s"
+
+[[docker.upstreams]]
+url = "https://gcr.io"
+prefix = "gcr"
+
+[go]
+enabled = true
+
+[pypi]
+enabled = true
+
+[npm]
+enabled = true
+
+[terraform]
+enabled = true
+
+[ansible]
+enabled = true
+
+[raw]
+enabled = true

@@ -56,34 +56,45 @@
     replace: 'SystemdCgroup = true'
   notify: Restart containerd
 
-- name: Configure containerd registry mirror for Docker Hub via NORA ({{ nora_fqdn }})
+- name: Remove stray config_path line from containerd config.toml
   ansible.builtin.lineinfile:
     path: /etc/containerd/config.toml
-    regexp: '^\s*config_path\s*='
-    insertafter: '\[plugins\."io\.containerd\.grpc\.v1\.cri"\.registry\]'
     line: '      config_path = "/etc/containerd/certs.d"'
-  failed_when: false
+    state: absent
   notify: Restart containerd
 
-- name: Ensure /etc/containerd/certs.d/docker.io directory exists
+- name: Ensure /etc/containerd/certs.d directories exist for all upstream registries
   ansible.builtin.file:
-    path: /etc/containerd/certs.d/docker.io
+    path: "/etc/containerd/certs.d/{{ item.host }}"
     state: directory
     owner: root
     group: root
     mode: "0755"
+  loop:
+    - { host: "docker.io", server: "https://registry-1.docker.io" }
+    - { host: "ghcr.io", server: "https://ghcr.io" }
+    - { host: "quay.io", server: "https://quay.io" }
+    - { host: "registry.k8s.io", server: "https://registry.k8s.io" }
+    - { host: "gcr.io", server: "https://gcr.io" }
 
-- name: Configure Docker Hub pull-through mirror pointing to NORA ({{ nora_fqdn }})
+- name: Configure containerd pull-through mirrors pointing to NORA ({{ nora_fqdn }})
   ansible.builtin.copy:
-    dest: /etc/containerd/certs.d/docker.io/hosts.toml
+    dest: "/etc/containerd/certs.d/{{ item.host }}/hosts.toml"
     owner: root
     group: root
     mode: "0644"
     content: |
-      server = "https://registry-1.docker.io"
+      server = "{{ item.server }}"
 
       [host."https://{{ nora_fqdn }}"]
         capabilities = ["pull", "resolve"]
+  loop:
+    - { host: "docker.io", server: "https://registry-1.docker.io" }
+    - { host: "ghcr.io", server: "https://ghcr.io" }
+    - { host: "quay.io", server: "https://quay.io" }
+    - { host: "registry.k8s.io", server: "https://registry.k8s.io" }
+    - { host: "gcr.io", server: "https://gcr.io" }
+  notify: Restart containerd
 
 - name: Ensure containerd service is enabled and running
   ansible.builtin.systemd:

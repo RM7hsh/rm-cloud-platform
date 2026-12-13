@@ -1,0 +1,327 @@
+---
+- name: Update CoreDNS records for hub.lab.rm.se on core-01
+  hosts: core_infra
+  become: true
+  tasks:
+    - name: Render updated lab.hosts with hub.lab.rm.se
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2"
+        dest: /etc/coredns/lab.hosts
+        mode: "0644"
+      notify: Restart coredns
+  handlers:
+    - name: Restart coredns
+      ansible.builtin.systemd:
+        name: coredns
+        state: restarted
+
+- name: Build Nextcloud Hub + Alert Webhook Images, Deploy Stack, Wire Keycloak OIDC, Talk & Deck
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ playbook_dir }}/../../../secrets/kubeconfig"
+    k8s_platform_dir: "{{ playbook_dir }}/../../../rm-k8s-platform"
+    root_dir: "{{ playbook_dir }}/../../.."
+    realm_name: "rm-cloud"
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  tasks:
+    - name: Ensure Nextcloud and PM credentials exist in secrets files
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! grep -q '^NEXTCLOUD_ADMIN_PASSWORD=' "{{ root_dir }}/secrets/platform_creds.env"; then
+          {
+            echo "NEXTCLOUD_ADMIN_PASSWORD=RmCloudHub2026!"
+            echo "RM_PM_USER=rm-pm"
+            echo "RM_PM_PASSWORD=RmCloudPm2026!"
+          } >> "{{ root_dir }}/secrets/platform_creds.env"
+        fi
+        if ! grep -q '^NEXTCLOUD_OIDC_SECRET=' "{{ root_dir }}/secrets/oidc.env"; then
+          echo "NEXTCLOUD_OIDC_SECRET=$(openssl rand -hex 24)" >> "{{ root_dir }}/secrets/oidc.env"
+        fi
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Build and push rm-cloud/nextcloud:31 & rm-cloud/talk-alert-webhook:1.0 via Kaniko + NORA
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set -a
+        source "{{ root_dir }}/secrets/gitea.env"
+        set +a
+
+        API="http://192.168.77.238:3000/api/v1"
+        if ! curl -fsS -H "Authorization: token ${GITEA_TOKEN}" "${API}/orgs/rm-cloud" >/dev/null 2>&1; then
+          curl -fsS -X POST -H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json" \
+            -d '{"username":"rm-cloud","full_name":"RM Cloud Platform Images","visibility":"public"}' "${API}/orgs" >/dev/null
+        fi
+
+        AUTH_B64=$(printf '%s:%s' "${GITEA_USER}" "${GITEA_TOKEN}" | base64 -w0)
+        CA_B64=$(base64 -w0 "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt")
+        NC_CTX=$(tar -C "{{ k8s_platform_dir }}/platform/nextcloud/docker/nextcloud" -czf - . | base64 -w0)
+        WH_CTX=$(tar -C "{{ k8s_platform_dir }}/platform/nextcloud/docker/talk-alert-webhook" -czf - . | base64 -w0)
+
+        run_kaniko() {
+          local pod_name="$1" dest="$2" ctx_b64="$3" mirror_flag="$4"
+          kubectl -n cicd delete pod "${pod_name}" --ignore-not-found >/dev/null 2>&1 || true
+          cat <<EOF | kubectl apply -f -
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: ${pod_name}
+          namespace: cicd
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: kaniko
+              image: gcr.io/kaniko-project/executor:v1.23.2-debug
+              command:
+                - /busybox/sh
+                - -ec
+                - |
+                  mkdir -p /kaniko/.docker /workspace
+                  echo "${CA_B64}" | base64 -d >> /kaniko/ssl/certs/ca-certificates.crt
+                  printf '{"auths":{"git.lab.rm.se":{"auth":"%s"}}}\n' "${AUTH_B64}" > /kaniko/.docker/config.json
+                  echo "${ctx_b64}" | base64 -d | tar -xzf - -C /workspace
+                  echo "${CA_B64}" | base64 -d > /workspace/rm-cloud-root-ca.crt
+                  /kaniko/executor \
+                    --context=/workspace \
+                    --dockerfile=/workspace/Dockerfile \
+                    --destination="${dest}" \
+                    ${mirror_flag}
+        EOF
+          for i in $(seq 1 90); do
+            PH=$(kubectl -n cicd get pod "${pod_name}" -o jsonpath='{.status.phase}')
+            if [ "${PH}" = "Succeeded" ] || [ "${PH}" = "Failed" ]; then break; fi
+            sleep 3
+          done
+          if [ "$(kubectl -n cicd get pod "${pod_name}" -o jsonpath='{.status.phase}')" != "Succeeded" ]; then
+            kubectl -n cicd logs "${pod_name}" --tail=30
+            kubectl -n cicd delete pod "${pod_name}" --wait=false >/dev/null 2>&1 || true
+            exit 1
+          fi
+          kubectl -n cicd delete pod "${pod_name}" --wait=false >/dev/null 2>&1 || true
+        }
+
+        run_kaniko "kaniko-build-nextcloud" "git.lab.rm.se/rm-cloud/nextcloud:31" "${NC_CTX}" "--registry-mirror=nora.lab.rm.se"
+        run_kaniko "kaniko-build-talk-wh" "git.lab.rm.se/rm-cloud/talk-alert-webhook:1.0" "${WH_CTX}" ""
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Deploy Nextcloud Hub stack (CNPG PostgreSQL, Valkey, Rook-Ceph PVC, Nextcloud 31, HTTPRoute)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set -a
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
+
+        kubectl create namespace nextcloud --dry-run=client -o yaml | kubectl apply -f -
+        kubectl -n nextcloud create secret generic nextcloud-admin-secret \
+          --from-literal=username="admin" \
+          --from-literal=password="${NEXTCLOUD_ADMIN_PASSWORD}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/nextcloud/nextcloud-stack.yaml"
+        kubectl -n nextcloud wait --for=condition=Ready cluster/nextcloud-pg --timeout=420s
+        kubectl -n nextcloud rollout status deployment/valkey --timeout=120s
+        kubectl -n nextcloud rollout status deployment/nextcloud --timeout=420s
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Provision Keycloak pm group, rm-pm user, and nextcloud OIDC client
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set -a
+        source "{{ root_dir }}/secrets/oidc.env"
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
+
+        kubectl -n identity port-forward svc/keycloak 18083:8080 >/tmp/kc-pf-09.log 2>&1 &
+        PF_PID=$!
+        trap 'kill ${PF_PID} >/dev/null 2>&1 || true' EXIT
+        for i in $(seq 1 30); do
+          curl -fsS http://127.0.0.1:18083/realms/master/.well-known/openid-configuration >/dev/null 2>&1 && break
+          sleep 2
+        done
+
+        KC_URL="http://127.0.0.1:18083"
+        TOKEN=$(curl -fsS -X POST "${KC_URL}/realms/master/protocol/openid-connect/token" \
+          -d "client_id=admin-cli" \
+          -d "username=admin" \
+          -d "password=${KEYCLOAK_ADMIN_PASSWORD}" \
+          -d "grant_type=password" | jq -r '.access_token')
+        AUTH="Authorization: Bearer ${TOKEN}"
+
+        GROUPS_SCOPE_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes" | jq -r '.[] | select(.name=="groups") | .id')
+
+        # Ensure pm group exists
+        PM_GID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=pm" | jq -r '.[] | select(.name=="pm") | .id // empty')
+        if [ -z "${PM_GID}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" -d '{"name":"pm"}' "${KC_URL}/admin/realms/{{ realm_name }}/groups"
+          PM_GID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=pm" | jq -r '.[] | select(.name=="pm") | .id')
+        fi
+
+        # Ensure rm-pm user exists in pm group
+        PM_UID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${RM_PM_USER}&exact=true" | jq -r '.[0].id // empty')
+        if [ -z "${PM_UID}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d "{\"username\":\"${RM_PM_USER}\",\"enabled\":true,\"email\":\"rm-pm@lab.rm.se\",\"emailVerified\":true,\"firstName\":\"Project\",\"lastName\":\"Manager\",\"requiredActions\":[]}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/users"
+          PM_UID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${RM_PM_USER}&exact=true" | jq -r '.[0].id')
+        fi
+        curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+          -d "{\"type\":\"password\",\"value\":\"${RM_PM_PASSWORD}\",\"temporary\":false}" \
+          "${KC_URL}/admin/realms/{{ realm_name }}/users/${PM_UID}/reset-password"
+        curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users/${PM_UID}/groups/${PM_GID}"
+
+        # Register nextcloud OIDC client
+        existing=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients?clientId=nextcloud" | jq -r '.[0].id // empty')
+        payload=$(jq -n --arg sec "${NEXTCLOUD_OIDC_SECRET}" '{
+          clientId: "nextcloud",
+          enabled: true,
+          clientAuthenticatorType: "client-secret",
+          secret: $sec,
+          standardFlowEnabled: true,
+          directAccessGrantsEnabled: true,
+          redirectUris: ["https://hub.lab.rm.se/apps/user_oidc/code", "https://hub.lab.rm.se/*"],
+          webOrigins: ["https://hub.lab.rm.se"],
+          protocol: "openid-connect",
+          fullScopeAllowed: true
+        }')
+        if [ -z "${existing}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" "${KC_URL}/admin/realms/{{ realm_name }}/clients"
+          existing=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients?clientId=nextcloud" | jq -r '.[0].id')
+        else
+          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}"
+        fi
+        curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/default-client-scopes/${GROUPS_SCOPE_ID}" || true
+        if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models" | jq -e '.[] | select(.name=="groups")' >/dev/null 2>&1; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d '{"name":"groups","protocol":"openid-connect","protocolMapper":"oidc-group-membership-mapper","config":{"full.path":"false","id.token.claim":"true","access.token.claim":"true","claim.name":"groups","userinfo.token.claim":"true"}}' \
+            "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models"
+        fi
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Configure Nextcloud Apps (Talk, Deck, Calendar, Notes, OIDC), Groups, Channels & Webhook
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set -a
+        source "{{ root_dir }}/secrets/oidc.env"
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
+
+        occ() {
+          local cmd=""
+          local arg
+          for arg in "$@"; do
+            cmd+=" $(printf '%q' "${arg}")"
+          done
+          kubectl -n nextcloud exec deploy/nextcloud -- su -s /bin/bash www-data -c "php /var/www/html/occ${cmd}"
+        }
+
+        for app in spreed deck calendar notes user_oidc; do
+          if ! occ app:list --output=json | jq -e ".enabled | has(\"${app}\")" >/dev/null 2>&1; then
+            occ app:install "${app}" >/dev/null 2>&1 || occ app:enable "${app}" >/dev/null
+          fi
+        done
+
+        # Configure Redis/Valkey locking & HTTPS reverse proxy settings
+        occ config:system:set overwriteprotocol --value="https"
+        occ config:system:set overwritehost --value="hub.lab.rm.se"
+        occ config:system:set overwrite.cli.url --value="https://hub.lab.rm.se"
+        occ config:system:set memcache.local --value='\\OC\\Memcache\\APCu'
+        occ config:system:set memcache.distributed --value='\\OC\\Memcache\\Redis'
+        occ config:system:set memcache.locking --value='\\OC\\Memcache\\Redis'
+        occ config:system:set allow_local_remote_servers --value=true --type=boolean
+
+        # Create RBAC groups matching Keycloak
+        for grp in engineers developers pm juniors; do
+          occ group:add "${grp}" >/dev/null 2>&1 || true
+        done
+
+        # Wire Keycloak user_oidc provider (no public self-registration)
+        occ config:app:set user_oidc allow_multiple_user_backends --value="1"
+        occ user_oidc:provider "rm-cloud-keycloak" \
+          --clientid="nextcloud" \
+          --clientsecret="${NEXTCLOUD_OIDC_SECRET}" \
+          --discoveryuri="https://auth.lab.rm.se/realms/{{ realm_name }}/.well-known/openid-configuration" \
+          --scope="openid profile email groups" \
+          --mapping-uid="preferred_username" \
+          --mapping-display-name="name" \
+          --mapping-email="email" \
+          --mapping-groups="groups" \
+          --group-provisioning=1 \
+          --send-id-token-hint=1
+
+        # Create Nextcloud Talk rooms via internal OCS API
+        NC_PASS="${NEXTCLOUD_ADMIN_PASSWORD}"
+        ROOMS_JSON=$(curl -fsS -u "admin:${NC_PASS}" -H "OCS-APIRequest: true" -H "Accept: application/json" \
+          "https://hub.lab.rm.se/ocs/v2.php/apps/spreed/api/v4/room" \
+          --cacert "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt")
+
+        ensure_room() {
+          local rname="$1"
+          local tok
+          tok=$(echo "${ROOMS_JSON}" | jq -r ".ocs.data[]? | select(.name==\"${rname}\") | .token // empty" | head -n1)
+          if [ -z "${tok}" ]; then
+            tok=$(curl -fsS -u "admin:${NC_PASS}" -H "OCS-APIRequest: true" -H "Accept: application/json" \
+              -X POST -d "roomType=3&roomName=${rname}" \
+              --cacert "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt" \
+              "https://hub.lab.rm.se/ocs/v2.php/apps/spreed/api/v4/room" | jq -r '.ocs.data.token')
+          fi
+          echo "${tok}"
+        }
+
+        ALERT_ROOM_TOKEN=$(ensure_room "infra-alerts")
+        ensure_room "ops-engineers" >/dev/null
+        ensure_room "dev-backend" >/dev/null
+        ensure_room "pm-projects" >/dev/null
+
+        # Create Deck Board + Stacks if empty
+        BOARDS=$(curl -fsS -u "admin:${NC_PASS}" -H "OCS-APIRequest: true" -H "Accept: application/json" \
+          --cacert "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt" \
+          "https://hub.lab.rm.se/index.php/apps/deck/api/v1.0/boards")
+        if ! echo "${BOARDS}" | jq -e '.[] | select(.title=="RM Cloud Platform Operations")' >/dev/null 2>&1; then
+          BID=$(curl -fsS -u "admin:${NC_PASS}" -H "OCS-APIRequest: true" -H "Content-Type: application/json" -H "Accept: application/json" \
+            -X POST -d '{"title":"RM Cloud Platform Operations","color":"0082c9"}' \
+            --cacert "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt" \
+            "https://hub.lab.rm.se/index.php/apps/deck/api/v1.0/boards" | jq -r '.id')
+          for stack_info in "Backlog:1" "In Progress:2" "Done:3"; do
+            stitle="${stack_info%%:*}"
+            sord="${stack_info##*:}"
+            SID=$(curl -fsS -u "admin:${NC_PASS}" -H "OCS-APIRequest: true" -H "Content-Type: application/json" -H "Accept: application/json" \
+              -X POST -d "{\"title\":\"${stitle}\",\"order\":${sord}}" \
+              --cacert "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt" \
+              "https://hub.lab.rm.se/index.php/apps/deck/api/v1.0/boards/${BID}/stacks" | jq -r '.id')
+            if [ "${stitle}" = "Done" ]; then
+              curl -fsS -u "admin:${NC_PASS}" -H "OCS-APIRequest: true" -H "Content-Type: application/json" -H "Accept: application/json" \
+                -X POST -d '{"title":"Deploy NORA Air-Gapped Registry & Base Org CI/CD","type":"plain","description":"NORA pull-through cache + Gitea base/* signed images + Kyverno Enforce"}' \
+                --cacert "{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt" \
+                "https://hub.lab.rm.se/index.php/apps/deck/api/v1.0/boards/${BID}/stacks/${SID}/cards" >/dev/null
+            fi
+          done
+        fi
+
+        # Deploy Alertmanager -> Nextcloud Talk Webhook Bridge
+        kubectl -n nextcloud create secret generic talk-alert-webhook-secret \
+          --from-literal=NEXTCLOUD_URL="http://nextcloud.nextcloud.svc.cluster.local" \
+          --from-literal=TALK_ROOM_TOKEN="${ALERT_ROOM_TOKEN}" \
+          --from-literal=TALK_BOT_USER="admin" \
+          --from-literal=TALK_BOT_PASSWORD="${NC_PASS}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/nextcloud/talk-alert-webhook.yaml"
+        kubectl -n nextcloud rollout status deployment/talk-alert-webhook --timeout=120s
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true

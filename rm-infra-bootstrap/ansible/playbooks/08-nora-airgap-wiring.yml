@@ -1,0 +1,37 @@
+---
+- name: Refresh baseline proxy and hosts configuration across all platform nodes
+  hosts: edge_lb:core_infra:nora_cache:gitea_server:observability:wiki_server:k8s_cluster
+  become: true
+  roles:
+    - common
+
+- name: Configure NORA multi-registry cache and apt-cacher-ng on nora-01
+  hosts: nora_cache
+  become: true
+  roles:
+    - nora
+
+- name: Configure Gitea Actions self-hosted local URL on git-01
+  hosts: gitea_server
+  become: true
+  roles:
+    - gitea
+
+- name: Wire Observability Docker NORA mirror, vmagent scrape, alerts and Alertmanager on obs-01
+  hosts: observability
+  become: true
+  roles:
+    - observability_core
+
+- name: Wire Wiki Docker NORA mirror and CA portal on wiki-01
+  hosts: wiki_server
+  become: true
+  roles:
+    - wiki_bookstack
+
+- name: Configure containerd 2.2.1 registry mirrors via NORA on Kubernetes nodes
+  hosts: k8s_cluster
+  become: true
+  serial: 2
+  roles:
+    - k8s_nodes

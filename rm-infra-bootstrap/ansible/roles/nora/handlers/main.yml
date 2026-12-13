@@ -4,3 +4,8 @@
     name: nora
     state: restarted
     daemon_reload: true
+
+- name: Restart apt-cacher-ng
+  ansible.builtin.systemd:
+    name: apt-cacher-ng
+    state: restarted

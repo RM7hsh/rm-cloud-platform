@@ -139,3 +139,59 @@ spec:
   selector:
     app: rook-ceph-rgw
     rook_object_store: rm-objectstore
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rook-ceph-tools
+  namespace: rook-ceph
+  labels:
+    app: rook-ceph-tools
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rook-ceph-tools
+  template:
+    metadata:
+      labels:
+        app: rook-ceph-tools
+    spec:
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: rook-ceph-tools
+          image: quay.io/ceph/ceph:v19.2.1
+          command: ["/bin/bash", "-c", "--"]
+          args:
+            - |
+              cat <<EOF > /etc/ceph/ceph.conf
+              [global]
+              mon_host = $(sed 's/[a-z]=//g' /etc/rook/mon-endpoints)
+              EOF
+              ceph-authtool /etc/ceph/ceph.client.admin.keyring --create-keyring --gen-key -n client.admin --cap mon 'allow *' --cap osd 'allow *' --cap mgr 'allow *' --cap mds 'allow *' >/dev/null
+              sed -i "s|key = .*|key = ${ROOK_CEPH_SECRET}|" /etc/ceph/ceph.client.admin.keyring
+              chmod 600 /etc/ceph/ceph.client.admin.keyring
+              trap : TERM INT; sleep infinity & wait
+          env:
+            - name: ROOK_CEPH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: rook-ceph-mon
+                  key: ceph-secret
+          volumeMounts:
+            - name: mon-endpoint-volume
+              mountPath: /etc/rook
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+      volumes:
+        - name: mon-endpoint-volume
+          configMap:
+            name: rook-ceph-mon-endpoints
+            items:
+              - key: data
+                path: mon-endpoints

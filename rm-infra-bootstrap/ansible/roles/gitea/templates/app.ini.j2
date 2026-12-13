@@ -7,7 +7,7 @@ DB_TYPE  = postgres
 HOST     = 127.0.0.1:5432
 NAME     = gitea
 USER     = gitea
-PASSWD   = {{ gitea_db_password | default('CHANGE_ME_DB_PASS') }}
+PASSWD   = {{ resolved_gitea_db_password | default(gitea_db_password | default('CHANGE_ME_DB_PASS')) }}
 SSL_MODE = disable
 
 [repository]
@@ -41,7 +41,7 @@ UPDATE_AVATAR            = false
 
 [actions]
 ENABLED = true
-DEFAULT_ACTIONS_URL = github
+DEFAULT_ACTIONS_URL = self
 
 [packages]
 ENABLED = true

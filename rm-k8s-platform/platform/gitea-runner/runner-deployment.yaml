@@ -14,10 +14,30 @@ spec:
         app: gitea-runner
     spec:
       serviceAccountName: gitea-runner
+      initContainers:
+        - name: trust-rm-ca
+          image: gitea/runner:latest
+          command:
+            - sh
+            - -ec
+            - cat /etc/ssl/certs/ca-certificates.crt /ca/rm-cloud-root-ca.crt > /merged-certs/ca-certificates.crt
+          volumeMounts:
+            - name: rm-ca
+              mountPath: /ca
+              readOnly: true
+            - name: merged-certs
+              mountPath: /merged-certs
       containers:
         - name: runner
           image: gitea/runner:latest
+          volumeMounts:
+            - name: merged-certs
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+              readOnly: true
           env:
+            - name: SSL_CERT_FILE
+              value: "/etc/ssl/certs/ca-certificates.crt"
             - name: GITEA_INSTANCE_URL
               value: "http://192.168.77.238:3000"
             - name: GITEA_RUNNER_REGISTRATION_TOKEN
@@ -38,3 +58,9 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+      volumes:
+        - name: rm-ca
+          configMap:
+            name: rm-cloud-ca
+        - name: merged-certs
+          emptyDir: {}

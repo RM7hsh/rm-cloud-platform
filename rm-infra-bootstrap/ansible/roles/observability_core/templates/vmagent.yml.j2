@@ -37,6 +37,11 @@ scrape_configs:
       - targets:
           - "{{ gitea_ip }}:3000"
 
+  - job_name: nora
+    static_configs:
+      - targets:
+          - "{{ nora_ip }}:4000"
+
   - job_name: victoriametrics_stack
     static_configs:
       - targets:

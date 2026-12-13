@@ -22,15 +22,38 @@
     state: started
     enabled: true
 
-- name: Create Gitea PostgreSQL database and user
+- name: Load Gitea credentials from secrets/gitea.env if present on controller
+  ansible.builtin.slurp:
+    src: "{{ playbook_dir }}/../../../secrets/gitea.env"
+  delegate_to: localhost
+  become: false
+  register: gitea_env_slurp
+  failed_when: false
+  no_log: true
+
+- name: Resolve Gitea DB password
+  ansible.builtin.set_fact:
+    resolved_gitea_db_password: >-
+      {{
+        ((gitea_env_slurp.content | default('') | b64decode).splitlines())
+        | select('match', '^GITEA_DB_PASSWORD=')
+        | map('regex_replace', '^GITEA_DB_PASSWORD=', '')
+        | first
+        | default(gitea_db_password | default('CHANGE_ME_DB_PASS'), true)
+      }}
+  no_log: true
+
+- name: Create or sync Gitea PostgreSQL database and user
   become_user: postgres
   ansible.builtin.shell: |
-    psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='gitea'" | grep -q 1 || \
-      psql -c "CREATE USER gitea WITH PASSWORD '{{ gitea_db_password | default('CHANGE_ME_DB_PASS') }}';"
+    psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='gitea'" | grep -q 1 \
+      && psql -c "ALTER USER gitea WITH PASSWORD '{{ resolved_gitea_db_password }}';" \
+      || psql -c "CREATE USER gitea WITH PASSWORD '{{ resolved_gitea_db_password }}';"
     psql -tAc "SELECT 1 FROM pg_database WHERE datname='gitea'" | grep -q 1 || \
       psql -c "CREATE DATABASE gitea OWNER gitea ENCODING 'UTF8';"
   register: gitea_pg_init
-  changed_when: "'CREATE' in gitea_pg_init.stdout"
+  no_log: true
+  changed_when: "'CREATE' in gitea_pg_init.stdout or 'ALTER' in gitea_pg_init.stdout"
 
 - name: Create Gitea directories
   ansible.builtin.file:

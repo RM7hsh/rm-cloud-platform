@@ -1,0 +1,150 @@
+name: Reusable Hardened Base Image DevSecOps CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        required: true
+        type: string
+      image_tag:
+        required: false
+        type: string
+        default: "latest"
+      dockerfile:
+        required: false
+        type: string
+        default: "Dockerfile"
+      context:
+        required: false
+        type: string
+        default: "."
+      registry:
+        required: false
+        type: string
+        default: "git.lab.rm.se"
+    secrets:
+      REGISTRY_USER:
+        required: false
+      REGISTRY_TOKEN:
+        required: false
+      COSIGN_KEY:
+        required: false
+      COSIGN_PASSWORD:
+        required: false
+      RM_ROOT_CA:
+        required: false
+
+jobs:
+  lint-and-secrets:
+    name: Secrets & Dockerfile Lint (Gitleaks + Hadolint)
+    runs-on: devsecops
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret Scanning (Gitleaks)
+        run: gitleaks detect --source . --no-git -v
+
+      - name: Dockerfile Lint (Hadolint)
+        run: |
+          hadolint --failure-threshold error "${{ inputs.dockerfile }}"
+
+  build-and-push:
+    name: Daemonless Rootless OCI Build (Kaniko + NORA Mirror)
+    needs: lint-and-secrets
+    runs-on: devsecops
+    container:
+      image: gcr.io/kaniko-project/executor:v1.23.2-debug
+    env:
+      REG_USER: ${{ secrets.REGISTRY_USER || github.actor }}
+      REG_TOKEN: ${{ secrets.REGISTRY_TOKEN || github.token }}
+      RM_ROOT_CA: ${{ secrets.RM_ROOT_CA }}
+      APT_PROXY: "http://192.168.77.237:3142"
+      NORA_HOST: "http://192.168.77.237:4000"
+    steps:
+      - name: Prepare CA Trust, Registry Auth & Source Context
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p /kaniko/.docker /tmp/src
+          if [ -n "${RM_ROOT_CA}" ]; then
+            printf '%s\n' "${RM_ROOT_CA}" >> /kaniko/ssl/certs/ca-certificates.crt
+          fi
+          AUTH_B64=$(printf '%s:%s' "${REG_USER}" "${REG_TOKEN}" | base64 | tr -d '\n')
+          printf '{"auths":{"%s":{"auth":"%s"}}}\n' "${{ inputs.registry }}" "${AUTH_B64}" > /kaniko/.docker/config.json
+
+          wget -q -O /tmp/repo.tar.gz \
+            --header="Authorization: token ${REG_TOKEN}" \
+            "http://192.168.77.238:3000/api/v1/repos/${GITHUB_REPOSITORY}/archive/${GITHUB_SHA}.tar.gz"
+          tar -xzf /tmp/repo.tar.gz -C /tmp/src --strip-components=1
+
+          CTX_DIR="/tmp/src/${{ inputs.context }}"
+          if [ -n "${RM_ROOT_CA}" ]; then
+            printf '%s\n' "${RM_ROOT_CA}" > "${CTX_DIR}/rm-cloud-root-ca.crt"
+          fi
+
+      - name: Build & Push OCI Image via Kaniko + NORA
+        shell: sh
+        run: |
+          set -eu
+          CTX_DIR="/tmp/src/${{ inputs.context }}"
+          DOCKERFILE_PATH="/tmp/src/${{ inputs.dockerfile }}"
+          DEST_TAG="${{ inputs.registry }}/${{ inputs.image_name }}:${{ inputs.image_tag }}"
+          DEST_SHA="${{ inputs.registry }}/${{ inputs.image_name }}:${GITHUB_SHA%"${GITHUB_SHA#????????}"}"
+          DEST_LATEST="${{ inputs.registry }}/${{ inputs.image_name }}:latest"
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            /kaniko/executor \
+              --context="${CTX_DIR}" \
+              --dockerfile="${DOCKERFILE_PATH}" \
+              --destination="${DEST_TAG}" \
+              --destination="${DEST_SHA}" \
+              --destination="${DEST_LATEST}" \
+              --registry-mirror=nora.lab.rm.se \
+              --build-arg="APT_PROXY=${APT_PROXY}" \
+              --build-arg="NORA_HOST=${NORA_HOST}"
+          else
+            /kaniko/executor \
+              --context="${CTX_DIR}" \
+              --dockerfile="${DOCKERFILE_PATH}" \
+              --no-push \
+              --registry-mirror=nora.lab.rm.se \
+              --build-arg="APT_PROXY=${APT_PROXY}" \
+              --build-arg="NORA_HOST=${NORA_HOST}"
+          fi
+
+  scan-sbom-and-sign:
+    name: CVE Gate (Trivy), SBOM (Syft) & Supply-Chain Sign (Cosign)
+    needs: build-and-push
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: devsecops
+    env:
+      REG_USER: ${{ secrets.REGISTRY_USER || github.actor }}
+      REG_PASS: ${{ secrets.REGISTRY_TOKEN || github.token }}
+    steps:
+      - name: Registry Login (Docker config for crane / syft / trivy / cosign)
+        run: |
+          mkdir -p ~/.docker
+          AUTH_B64=$(printf '%s:%s' "${REG_USER}" "${REG_PASS}" | base64 -w0)
+          jq -n --arg reg "${{ inputs.registry }}" --arg auth "${AUTH_B64}" \
+            '{auths: {($reg): {auth: $auth}}}' > ~/.docker/config.json
+
+      - name: Resolve Immutable Digest, Generate SBOM (Syft) & Trivy CVE Gate
+        id: verify
+        run: |
+          SHORT_SHA="${GITHUB_SHA::8}"
+          DIGEST=$(crane digest "${{ inputs.registry }}/${{ inputs.image_name }}:${SHORT_SHA}")
+          IMAGE_REF="${{ inputs.registry }}/${{ inputs.image_name }}@${DIGEST}"
+          echo "image_ref=${IMAGE_REF}" | tee -a "${GITHUB_OUTPUT}"
+          syft "${IMAGE_REF}" -o cyclonedx-json=sbom.cdx.json
+          ls -lh sbom.cdx.json
+          trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed --no-progress "${IMAGE_REF}"
+
+      - name: Sign & Verify OCI Image Digest with Cosign
+        if: ${{ secrets.COSIGN_KEY != '' }}
+        env:
+          COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          cosign sign --yes --key env://COSIGN_KEY "${{ steps.verify.outputs.image_ref }}"
+          cosign public-key --key env://COSIGN_KEY > /tmp/cosign.pub
+          cosign verify --key /tmp/cosign.pub "${{ steps.verify.outputs.image_ref }}" | head -c 500
