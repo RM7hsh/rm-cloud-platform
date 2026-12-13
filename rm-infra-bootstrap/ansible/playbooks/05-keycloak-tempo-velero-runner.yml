@@ -128,10 +128,37 @@
         executable: /bin/bash
       changed_when: true
 
-    - name: Deploy Keycloak 26.8.2 (OIDC IdP) into identity namespace
+    - name: Deploy HA CloudNativePG PostgreSQL (keycloak-pg) & Keycloak 26.8.2 (OIDC IdP)
+      tags: [keycloak]
       ansible.builtin.shell: |
         set -euo pipefail
+        set -a && source "{{ root_dir }}/secrets/platform_creds.env" && set +a
         kubectl create namespace identity --dry-run=client -o yaml | kubectl apply -f -
+
+        kubectl -n identity create secret generic keycloak-admin-secret \
+          --from-literal=username="admin" \
+          --from-literal=password="${KEYCLOAK_ADMIN_PASSWORD}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+
+        cat <<'EOF' | kubectl apply -f -
+        apiVersion: postgresql.cnpg.io/v1
+        kind: Cluster
+        metadata:
+          name: keycloak-pg
+          namespace: identity
+        spec:
+          instances: 2
+          bootstrap:
+            initdb:
+              database: keycloak
+              owner: keycloak
+          storage:
+            size: 5Gi
+            storageClass: rook-ceph-block
+        EOF
+
+        kubectl -n identity wait --for=condition=Ready cluster/keycloak-pg --timeout=420s
+
         cat <<'EOF' | kubectl apply -f -
         apiVersion: apps/v1
         kind: Deployment
@@ -140,6 +167,8 @@
           namespace: identity
         spec:
           replicas: 1
+          strategy:
+            type: Recreate
           selector:
             matchLabels:
               app: keycloak
@@ -156,16 +185,44 @@
               containers:
                 - name: keycloak
                   image: quay.io/keycloak/keycloak:26.8.2
-                  args: ["start-dev", "--http-port=8080", "--proxy-headers=xforwarded"]
+                  args: ["start", "--http-enabled=true", "--http-port=8080", "--proxy-headers=xforwarded"]
                   env:
                     - name: KC_BOOTSTRAP_ADMIN_USERNAME
-                      value: "admin"
+                      valueFrom:
+                        secretKeyRef:
+                          name: keycloak-admin-secret
+                          key: username
                     - name: KC_BOOTSTRAP_ADMIN_PASSWORD
-                      value: "{{ keycloak_admin_password | default(lookup('env', 'KEYCLOAK_ADMIN_PASSWORD') | default('CHANGE_ME_KEYCLOAK_ADMIN', true)) }}"
+                      valueFrom:
+                        secretKeyRef:
+                          name: keycloak-admin-secret
+                          key: password
+                    - name: KC_DB
+                      value: "postgres"
+                    - name: KC_DB_URL
+                      value: "jdbc:postgresql://keycloak-pg-rw.identity.svc.cluster.local:5432/keycloak"
+                    - name: KC_DB_USERNAME
+                      valueFrom:
+                        secretKeyRef:
+                          name: keycloak-pg-app
+                          key: username
+                    - name: KC_DB_PASSWORD
+                      valueFrom:
+                        secretKeyRef:
+                          name: keycloak-pg-app
+                          key: password
                     - name: KC_HOSTNAME
                       value: "https://auth.lab.rm.se"
+                    - name: KC_HEALTH_ENABLED
+                      value: "true"
                   ports:
                     - containerPort: 8080
+                  readinessProbe:
+                    httpGet:
+                      path: /realms/master/.well-known/openid-configuration
+                      port: 8080
+                    initialDelaySeconds: 20
+                    periodSeconds: 10
                   securityContext:
                     allowPrivilegeEscalation: false
                     capabilities:
@@ -210,8 +267,10 @@
                 - name: keycloak
                   port: 8080
         EOF
+        kubectl -n identity rollout status deployment/keycloak --timeout=300s
       args:
         executable: /bin/bash
+      no_log: true
       changed_when: true
 
     - name: Expose ArgoCD and Hubble UI via Cilium Gateway HTTPRoutes

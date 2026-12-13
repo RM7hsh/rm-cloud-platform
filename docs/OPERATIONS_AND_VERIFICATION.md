@@ -13,10 +13,11 @@
 
 | Сервис | URL / Адрес | Логин / Пользователь | Где хранится пароль / токен / способ входа |
 |---|---|---|---|
-| **Keycloak SSO (IdP)** | `https://auth.lab.rm.se` | `admin` (master) / `rm-sre` (realm `rm-cloud`) | Bootstrap admin: `KEYCLOAK_ADMIN_PASSWORD` (`secrets/platform_creds.env` или env при запуске `05`/`06`). Пользователь SSO: `secrets/oidc.env` (`SRE_USER` / `SRE_PASSWORD`) |
-| **ArgoCD** | `https://argocd.lab.rm.se` | `admin` / кнопка **Log in via Keycloak** (`rm-sre`) | Локальный `admin`: `kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" \| base64 -d`. SSO: через Keycloak `rm-sre` |
-| **Grafana** | `https://grafana.lab.rm.se` | `admin` / кнопка **Sign in with Keycloak** (`rm-sre`) | `GF_SECURITY_ADMIN_PASSWORD` (`secrets/platform_creds.env` или `docker-compose.yml` на `obs-01`) и OIDC `secrets/oidc.env` |
-| **Gitea (Git + OCI Registry)** | `https://git.lab.rm.se` | `rm-admin` / **Keycloak OAuth2** (`rm-sre`) | `GITEA_USER`, `GITEA_PASSWORD`, `GITEA_TOKEN` в `secrets/gitea.env` |
+| **RM Wiki (Документация и курс)** | `https://wiki.lab.rm.se` | Без авторизации (внутри LAN/VPN) | Внутрикластерный портал MkDocs Material (развёрнут через ArgoCD `rm-wiki`) |
+| **Keycloak SSO (IdP)** | `https://auth.lab.rm.se` | `admin` / `rm7` (`master`), `rm-sre` / `rm7` (`rm-cloud`) | HA PostgreSQL (`keycloak-pg`). Пароли в `secrets/platform_creds.env` (`KEYCLOAK_ADMIN_PASSWORD`, `RM7_PASSWORD`) и `secrets/oidc.env` (`SRE_USER`, `SRE_PASSWORD`). Саморегистрация отключена |
+| **ArgoCD** | `https://argocd.lab.rm.se` | `admin` / кнопка **Log in via Keycloak** (`rm7`, `rm-sre`) | Локальный `admin`: `ARGOCD_ADMIN_PASSWORD` в `secrets/platform_creds.env`. SSO: через Keycloak (`rm7` / `rm-sre`) |
+| **Grafana** | `https://grafana.lab.rm.se` | `admin` / `rm7` / **Sign in with Keycloak** | `GRAFANA_ADMIN_PASSWORD` и `RM7_PASSWORD` в `secrets/platform_creds.env`; OIDC через Keycloak (`GF_USERS_ALLOW_SIGN_UP=false`) |
+| **Gitea (Git + OCI Registry)** | `https://git.lab.rm.se` | `rm-admin` / `rm7` / **Keycloak OAuth2** | `GITEA_USER`, `GITEA_PASSWORD`, `GITEA_TOKEN` в `secrets/gitea.env`; `RM7_PASSWORD` в `secrets/platform_creds.env` (`DISABLE_REGISTRATION=true`) |
 | **OpenBao (Vault / PKI CA)** | `https://vault.lab.rm.se` | Token / Root Token | `root_token` и ключи `unseal_keys_b64` в `secrets/openbao_init.json` |
 | **Telemetry Go API** | `https://api.lab.rm.se` | Публичный lab API | Проверка: `/healthz`, `/readyz`, `/metrics`, `/api/v1/events` |
 | **VictoriaMetrics / Alertmanager** | `https://vm.lab.rm.se`, `https://alertmanager.lab.rm.se` | Внутренний доступ | Метрики кластера и нод, правила `vmalert` |
@@ -31,16 +32,19 @@
 ### Быстрый просмотр локальных учётных данных на `mgmt-01`
 
 ```bash
-# 1. Gitea admin логин/пароль/API токен
+# 1. Пароли платформы и персонального админа rm7
+cat ~/rm-cloud-platform/secrets/platform_creds.env
+
+# 2. Gitea admin логин/пароль/API токен
 cat ~/rm-cloud-platform/secrets/gitea.env
 
-# 2. Keycloak SRE пользователь и OIDC Client Secrets
+# 3. Keycloak SRE пользователь и OIDC Client Secrets
 cat ~/rm-cloud-platform/secrets/oidc.env
 
-# 3. OpenBao Root Token & Unseal Keys
+# 4. OpenBao Root Token & Unseal Keys
 jq '{root_token, unseal_keys_b64}' ~/rm-cloud-platform/secrets/openbao_init.json
 
-# 4. Начальный пароль ArgoCD admin
+# 5. (Legacy) Initial secret ArgoCD (после запуска playbook 06 пароль admin задаётся из platform_creds.env)
 KUBECONFIG=~/rm-cloud-platform/secrets/kubeconfig \
   kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
 ```
@@ -119,7 +123,11 @@ kubectl -n telemetry delete pod "$POD"
 kubectl -n telemetry rollout status deploy/telemetry-api --timeout=90s
 
 # 4. Проверка DNS (CoreDNS .236 и делегирование на legacy Unbound .7)
-dig +short @192.168.77.236 git.lab.rm.se server5.rm.se gateway.rm.se
+dig +short @192.168.77.236 git.lab.rm.se wiki.lab.rm.se auth.lab.rm.se server5.rm.se
+
+# 5. Проверка внутреннего Wiki-портала и Keycloak
+curl -fsSI https://wiki.lab.rm.se/ | head -n 5
+curl -fsS https://auth.lab.rm.se/realms/rm-cloud/.well-known/openid-configuration | jq '{issuer, end_session_endpoint}'
 ```
 
 ### Шаг 5. Юнит-тесты Go-сервиса и валидация IaC

@@ -10,9 +10,9 @@
 
 | Репозиторий | Слой | Назначение |
 |---|---|---|
-| [`rm-cloud-platform`](.) | Umbrella | Единая архитектура, документация, runbooks, матрица сетей/портов и оркестрация |
-| [`rm-infra-bootstrap`](./rm-infra-bootstrap/README.md) | Layer 0–1 (IaaS & Core) | Packer-образы, OpenTofu (`bpg/proxmox`), Ansible-роли (`HAProxy + Keepalived`, `CoreDNS + etcd`, `Unbound cleanup`, `OpenBao PKI`, `NORA Proxy Cache`, `Gitea`, `Observability Core`, `kubeadm` K8s `v1.37.3`) |
-| [`rm-k8s-platform`](./rm-k8s-platform/README.md) | Layer 2 (GitOps Platform) | ArgoCD App-of-Apps, `Cilium v1.20.5` (eBPF + Gateway API + Hubble), `Tetragon`, `Rook-Ceph v1.21.3` (RBD + CephFS + S3 RGW), `CloudNativePG`, `Valkey`, `cert-manager`, `External Secrets`, `Keycloak`, `Kyverno`, `Trivy Operator`, `ExternalDNS`, `Velero` (ручной DR), `VictoriaMetrics Operator`, `Vector`, `OTel Collector + Tempo`, `gitea/runner` |
+| [`rm-cloud-platform`](.) | Umbrella | Единая архитектура, документация, курс [Wiki (`docs/wiki/`)](./docs/wiki/docs/index.md), runbooks, матрица сетей/портов и оркестрация |
+| [`rm-infra-bootstrap`](./rm-infra-bootstrap/README.md) | Layer 0–1 (IaaS & Core) | Packer-образы (`x86-64-v3`), OpenTofu (`bpg/proxmox`, `virtio-balloon`), Ansible-роли (`HAProxy + Keepalived`, `CoreDNS + etcd`, `Unbound cleanup`, `OpenBao PKI`, `NORA Proxy Cache`, `Gitea`, `Observability Core`, `kubeadm` K8s `v1.37.3`) |
+| [`rm-k8s-platform`](./rm-k8s-platform/README.md) | Layer 2 (GitOps Platform) | ArgoCD App-of-Apps, `Cilium v1.20.5` (eBPF + Gateway API + Hubble), `Tetragon`, `Rook-Ceph v1.21.3` (RBD + CephFS + S3 RGW), `CloudNativePG`, `Valkey`, `cert-manager`, `External Secrets`, `Keycloak` (HA `keycloak-pg`), `rm-wiki` (MkDocs), `Kyverno`, `Trivy Operator`, `ExternalDNS`, `Velero` (ручной DR), `VictoriaMetrics Operator`, `Vector`, `OTel Collector + Tempo`, `gitea/runner` |
 | [`rm-telemetry-service`](./rm-telemetry-service/README.md) | Layer 3 (Workload) | Go REST API микросервис телеметрии (`PostgreSQL CNPG` + `Valkey` + `OpenTelemetry` + Prometheus `/metrics` + JSON stdout), Helm-чарт и Gitea Actions CI/CD |
 | [`rm-sre-toolkit`](./rm-sre-toolkit/README.md) | Layer 4 (SRE & Chaos) | Go CLI `labctl`, Python-скрипты аудита, `k6` нагрузочный профиль, `PodChaos`-сценарии, Grafana Dashboards-as-Code и `vmalert` правила |
 
@@ -26,6 +26,7 @@ flowchart LR
 
   CiliumGW --> ArgoCD["argocd.lab.rm.se"]
   CiliumGW --> Keycloak["auth.lab.rm.se (OIDC IdP)"]
+  CiliumGW --> Wiki["wiki.lab.rm.se (MkDocs Курс)"]
   CiliumGW --> Telemetry["api.lab.rm.se (Go REST API)"]
   CiliumGW --> Tempo["tempo.lab.rm.se"]
   CiliumGW --> Hubble["hubble.lab.rm.se"]

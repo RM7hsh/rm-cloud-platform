@@ -3,7 +3,7 @@ locals {
     "k8s-cp-01" = {
       vm_id             = 9201
       cores             = 4
-      memory_mb         = 4096
+      memory_mb         = 6144
       disk_gb           = 40
       extra_raw_disk_gb = 0
       ip_cidr           = "192.168.77.241/24"
@@ -12,7 +12,7 @@ locals {
     "k8s-cp-03" = {
       vm_id             = 9203
       cores             = 4
-      memory_mb         = 4096
+      memory_mb         = 6144
       disk_gb           = 40
       extra_raw_disk_gb = 0
       ip_cidr           = "192.168.77.243/24"
@@ -21,7 +21,7 @@ locals {
     "k8s-w-01" = {
       vm_id             = 9211
       cores             = 6
-      memory_mb         = 12288
+      memory_mb         = 16384
       disk_gb           = 50
       extra_raw_disk_gb = 120
       ip_cidr           = "192.168.77.245/24"
@@ -33,7 +33,7 @@ locals {
     "k8s-cp-02" = {
       vm_id             = 9202
       cores             = 4
-      memory_mb         = 4096
+      memory_mb         = 6144
       disk_gb           = 40
       extra_raw_disk_gb = 0
       ip_cidr           = "192.168.77.242/24"
@@ -42,7 +42,7 @@ locals {
     "k8s-w-02" = {
       vm_id             = 9212
       cores             = 6
-      memory_mb         = 12288
+      memory_mb         = 16384
       disk_gb           = 50
       extra_raw_disk_gb = 120
       ip_cidr           = "192.168.77.246/24"
@@ -51,7 +51,7 @@ locals {
     "k8s-w-03" = {
       vm_id             = 9213
       cores             = 6
-      memory_mb         = 12288
+      memory_mb         = 16384
       disk_gb           = 50
       extra_raw_disk_gb = 120
       ip_cidr           = "192.168.77.247/24"

@@ -1,0 +1,46 @@
+site_name: RM Cloud Platform Wiki
+site_description: База знаний и практический курс от Новичка до Сеньора по всем сервисам кластера lab.rm.se
+docs_dir: docs
+theme:
+  name: material
+  language: ru
+  palette:
+    - scheme: slate
+      primary: cyan
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Светлая тема
+    - scheme: default
+      primary: cyan
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Тёмная тема
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+nav:
+  - Главная и доступы: index.md
+  - 1. Proxmox, Packer, OpenTofu, Ansible: 01-infra-iac.md
+  - 2. CoreDNS, HAProxy и Keepalived: 02-network-dns-edge.md
+  - 3. OpenBao PKI, cert-manager, Keycloak SSO: 03-security-pki-sso.md
+  - 4. Gitea, NORA Cache и CI/CD: 04-cicd-registry.md
+  - 5. Kubernetes, Cilium eBPF, Kyverno, Tetragon: 05-kubernetes-cilium.md
+  - 6. GitOps и ArgoCD: 06-gitops-argocd.md
+  - 7. Rook-Ceph, CloudNativePG, Valkey, Velero: 07-storage-databases.md
+  - 8. Мониторинг, логи, трейсы и SRE (Go/k6): 08-observability-sre.md
+  - 9. Дорожная карта и следующие лабораторки: 09-next-labs.md

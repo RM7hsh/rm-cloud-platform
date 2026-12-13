@@ -59,8 +59,9 @@ build {
 
   provisioner "shell" {
     inline = [
-      "sudo systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true",
-      "sudo systemctl disable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true",
+      "sudo systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer fwupd ModemManager multipathd udisks2 || true",
+      "sudo systemctl disable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer fwupd fwupd-refresh.timer ModemManager multipathd multipathd.socket udisks2 || true",
+      "sudo sed -i 's/^Prompt=.*/Prompt=never/' /etc/update-manager/release-upgrades || true",
       "sudo sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirror.yandex.ru/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://mirror.yandex.ru/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources",
       "sudo apt-get update -y && sudo apt-get install -y qemu-guest-agent curl jq ca-certificates",
       "sudo cloud-init clean --logs",

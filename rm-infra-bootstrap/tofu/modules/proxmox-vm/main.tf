@@ -24,6 +24,7 @@ resource "proxmox_virtual_environment_vm" "this" {
 
   memory {
     dedicated = var.memory_mb
+    floating  = var.memory_mb
   }
 
   scsi_hardware = "virtio-scsi-single"

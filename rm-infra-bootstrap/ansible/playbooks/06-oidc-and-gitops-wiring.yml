@@ -67,7 +67,10 @@
     - name: Provision Keycloak realm rm-cloud, groups, SRE user, and OIDC clients via Admin REST API
       ansible.builtin.shell: |
         set -euo pipefail
-        eval "$(cat '{{ oidc_secrets_file }}')"
+        set -a
+        source "{{ oidc_secrets_file }}"
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
 
         kubectl -n identity port-forward svc/keycloak 18080:8080 >/tmp/kc-pf.log 2>&1 &
         PF_PID=$!
@@ -83,17 +86,49 @@
         KC_URL="http://127.0.0.1:18080"
         TOKEN=$(curl -fsS -X POST "${KC_URL}/realms/master/protocol/openid-connect/token" \
           -d "client_id=admin-cli" \
-          -d "username={{ keycloak_admin_user }}" \
-          -d "password={{ keycloak_admin_pass }}" \
+          -d "username=${KEYCLOAK_ADMIN_USER:-{{ keycloak_admin_user }}}" \
+          -d "password=${KEYCLOAK_ADMIN_PASSWORD:-{{ keycloak_admin_pass }}}" \
           -d "grant_type=password" | jq -r '.access_token')
 
         AUTH="Authorization: Bearer ${TOKEN}"
 
-        # Create realm if missing
+        # Create realm if missing and enforce registration disabled
         if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}" >/dev/null 2>&1; then
           curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
-            -d '{"realm":"{{ realm_name }}","enabled":true,"displayName":"RM Cloud Platform"}' \
+            -d '{"realm":"{{ realm_name }}","enabled":true,"displayName":"RM Cloud Platform","registrationAllowed":false,"loginWithEmailAllowed":true}' \
             "${KC_URL}/admin/realms"
+        else
+          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+            -d '{"enabled":true,"displayName":"RM Cloud Platform","registrationAllowed":false,"loginWithEmailAllowed":true}' \
+            "${KC_URL}/admin/realms/{{ realm_name }}"
+        fi
+        curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+          -d '{"registrationAllowed":false}' \
+          "${KC_URL}/admin/realms/master"
+
+        # Ensure OIDC 'groups' client scope exists with group membership mapper
+        GROUPS_SCOPE_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes" | jq -r '.[] | select(.name=="groups") | .id // empty')
+        if [ -z "${GROUPS_SCOPE_ID}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d '{"name":"groups","description":"OIDC groups membership claim","protocol":"openid-connect","attributes":{"include.in.token.scope":"true","display.on.consent.screen":"false"}}' \
+            "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes"
+          GROUPS_SCOPE_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes" | jq -r '.[] | select(.name=="groups") | .id')
+        fi
+        if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes/${GROUPS_SCOPE_ID}/protocol-mappers/models" | jq -e '.[] | select(.name=="groups")' >/dev/null 2>&1; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d '{
+              "name":"groups",
+              "protocol":"openid-connect",
+              "protocolMapper":"oidc-group-membership-mapper",
+              "config":{
+                "full.path":"false",
+                "id.token.claim":"true",
+                "access.token.claim":"true",
+                "claim.name":"groups",
+                "userinfo.token.claim":"true"
+              }
+            }' \
+            "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes/${GROUPS_SCOPE_ID}/protocol-mappers/models"
         fi
 
         # Create groups
@@ -106,19 +141,47 @@
           fi
         done
 
-        # Create SRE admin user & assign platform-admins group
-        USER_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${SRE_USER}" | jq -r ".[0].id // empty")
-        if [ -z "${USER_ID}" ]; then
-          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
-            -d "{\"username\":\"${SRE_USER}\",\"enabled\":true,\"email\":\"sre@lab.rm.se\",\"emailVerified\":true,\"firstName\":\"RM\",\"lastName\":\"SRE\"}" \
-            "${KC_URL}/admin/realms/{{ realm_name }}/users"
-          USER_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${SRE_USER}" | jq -r ".[0].id")
-          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
-            -d "{\"type\":\"password\",\"value\":\"${SRE_PASSWORD}\",\"temporary\":false}" \
-            "${KC_URL}/admin/realms/{{ realm_name }}/users/${USER_ID}/reset-password"
-        fi
+        # Create/sync SRE admin user & personal admin user (rm7) in rm-cloud + master realms
         ADMIN_GRP_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=platform-admins" | jq -r '.[] | select(.name=="platform-admins") | .id')
-        curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users/${USER_ID}/groups/${ADMIN_GRP_ID}"
+
+        ensure_rm_user() {
+          local uname="$1" upass="$2" email="$3" fname="$4" lname="$5"
+          local uid
+          uid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${uname}&exact=true" | jq -r ".[0].id // empty")
+          if [ -z "${uid}" ]; then
+            curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"username\":\"${uname}\",\"enabled\":true,\"email\":\"${email}\",\"emailVerified\":true,\"firstName\":\"${fname}\",\"lastName\":\"${lname}\",\"requiredActions\":[]}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/users"
+            uid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${uname}&exact=true" | jq -r ".[0].id")
+          else
+            curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"enabled\":true,\"email\":\"${email}\",\"emailVerified\":true,\"firstName\":\"${fname}\",\"lastName\":\"${lname}\",\"requiredActions\":[]}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/users/${uid}"
+          fi
+          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+            -d "{\"type\":\"password\",\"value\":\"${upass}\",\"temporary\":false}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/users/${uid}/reset-password"
+          curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users/${uid}/groups/${ADMIN_GRP_ID}"
+        }
+
+        ensure_rm_user "${SRE_USER}" "${SRE_PASSWORD}" "sre@lab.rm.se" "RM" "SRE"
+        ensure_rm_user "${RM7_USER}" "${RM7_PASSWORD}" "rm7@lab.rm.se" "Rajabali" "Rahimov"
+
+        # Also grant personal admin user (rm7) full Keycloak master-realm Admin access
+        M_UID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/master/users?username=${RM7_USER}&exact=true" | jq -r ".[0].id // empty")
+        if [ -z "${M_UID}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d "{\"username\":\"${RM7_USER}\",\"enabled\":true,\"email\":\"rm7@lab.rm.se\",\"emailVerified\":true,\"firstName\":\"Rajabali\",\"lastName\":\"Rahimov\",\"requiredActions\":[]}" \
+            "${KC_URL}/admin/realms/master/users"
+          M_UID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/master/users?username=${RM7_USER}&exact=true" | jq -r ".[0].id")
+        fi
+        curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+          -d "{\"type\":\"password\",\"value\":\"${RM7_PASSWORD}\",\"temporary\":false}" \
+          "${KC_URL}/admin/realms/master/users/${M_UID}/reset-password"
+        M_ADMIN_ROLE=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/master/roles/admin" | jq -c '{id, name}')
+        curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+          -d "[${M_ADMIN_ROLE}]" \
+          "${KC_URL}/admin/realms/master/users/${M_UID}/role-mappings/realm"
 
         ensure_client() {
           local cid="$1"
@@ -147,6 +210,9 @@
             curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" \
               "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}"
           fi
+          # Ensure 'groups' client scope is attached as default client scope
+          curl -fsS -X PUT -H "${AUTH}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/default-client-scopes/${GROUPS_SCOPE_ID}" || true
           # Ensure groups claim mapper exists
           if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models" | jq -e '.[] | select(.name=="groups")' >/dev/null 2>&1; then
             curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
@@ -177,7 +243,10 @@
     - name: Wire ArgoCD TLS certs, OIDC Root CA, and Keycloak Client Secret
       ansible.builtin.shell: |
         set -euo pipefail
-        eval "$(cat '{{ oidc_secrets_file }}')"
+        set -a
+        source "{{ oidc_secrets_file }}"
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
         ROOT_CA_FILE="{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt"
 
         kubectl -n argocd create configmap argocd-tls-certs-cm \
@@ -185,8 +254,12 @@
           --from-file=auth.lab.rm.se="${ROOT_CA_FILE}" \
           --dry-run=client -o yaml | kubectl apply -f -
 
+        ARGO_BCRYPT=$(python3 -c "import os; from passlib.hash import bcrypt; print(bcrypt.using(rounds=10, ident='2a').hash(os.environ['ARGOCD_ADMIN_PASSWORD']))" <<< "" )
+        NOW_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         kubectl -n argocd patch secret argocd-secret --type merge \
-          -p "{\"stringData\":{\"oidc.keycloak.clientSecret\":\"${ARGOCD_OIDC_SECRET}\"}}"
+          -p "{\"stringData\":{\"oidc.keycloak.clientSecret\":\"${ARGOCD_OIDC_SECRET}\",\"admin.password\":\"${ARGO_BCRYPT}\",\"admin.passwordMtime\":\"${NOW_ISO}\"}}"
+        kubectl -n argocd patch secret argocd-initial-admin-secret --type merge \
+          -p "{\"stringData\":{\"password\":\"${ARGOCD_ADMIN_PASSWORD}\"}}" || true
 
         ROOT_CA_INDENTED=$(sed 's/^/        /' "${ROOT_CA_FILE}")
         cat <<EOF > /tmp/argocd-cm-patch.yaml
@@ -278,6 +351,57 @@
     - name: Flush handlers so CoreDNS has updated records before Gitea OAuth discovery
       ansible.builtin.meta: flush_handlers
 
+    - name: Harden Gitea app.ini (disable self-registration, enable OAuth2 auto-registration)
+      community.general.ini_file:
+        path: /etc/gitea/app.ini
+        section: "{{ item.section }}"
+        option: "{{ item.option }}"
+        value: "{{ item.value }}"
+        mode: "0660"
+      loop:
+        - { section: "service", option: "DISABLE_REGISTRATION", value: "true" }
+        - { section: "service", option: "SHOW_REGISTRATION_BUTTON", value: "false" }
+        - { section: "service", option: "ALLOW_ONLY_EXTERNAL_REGISTRATION", value: "false" }
+        - { section: "service", option: "DEFAULT_KEEP_EMAIL_PRIVATE", value: "true" }
+        - { section: "oauth2_client", option: "ENABLE_AUTO_REGISTRATION", value: "true" }
+        - { section: "oauth2_client", option: "ACCOUNT_LINKING", value: "auto" }
+        - { section: "oauth2_client", option: "USERNAME", value: "preferred_username" }
+        - { section: "oauth2_client", option: "OPENID_CONNECT_SCOPES", value: "openid profile email" }
+        - { section: "oauth2_client", option: "UPDATE_AVATAR", value: "false" }
+        - { section: "actions", option: "DEFAULT_ACTIONS_URL", value: "github" }
+        - { section: "security", option: "LOGIN_REMEMBER_DAYS", value: "7" }
+      when: "'gitea_server' in group_names"
+      notify: Restart gitea
+
+    - name: Load platform credentials on controller for Gitea personal admin
+      delegate_to: localhost
+      become: false
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../../../secrets/platform_creds.env"
+      register: git_platform_creds_slurp
+      when: "'gitea_server' in group_names"
+      no_log: true
+
+    - name: Ensure personal admin user (rm7) exists in Gitea
+      become_user: git
+      vars:
+        rm7_user: "{{ (git_platform_creds_slurp.content | b64decode | regex_findall('RM7_USER=(.*)') | first) | trim }}"
+        rm7_pass: "{{ (git_platform_creds_slurp.content | b64decode | regex_findall('RM7_PASSWORD=(.*)') | first) | trim }}"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if /usr/local/bin/gitea admin user list --config /etc/gitea/app.ini | awk 'NR>1{print $2}' | grep -qx "{{ rm7_user }}"; then
+          /usr/local/bin/gitea admin user change-password --config /etc/gitea/app.ini --username "{{ rm7_user }}" --password "{{ rm7_pass }}" --must-change-password=false
+        else
+          /usr/local/bin/gitea admin user create --config /etc/gitea/app.ini --username "{{ rm7_user }}" --password "{{ rm7_pass }}" --email "rm7@lab.rm.se" --admin --must-change-password=false
+          echo "CREATED"
+        fi
+      args:
+        executable: /bin/bash
+      register: gitea_rm7_user
+      when: "'gitea_server' in group_names"
+      no_log: true
+      changed_when: "'CREATED' in gitea_rm7_user.stdout"
+
     - name: Load Gitea OIDC client secret from controller
       delegate_to: localhost
       become: false
@@ -315,6 +439,10 @@
       ansible.builtin.systemd:
         name: coredns
         state: restarted
+    - name: Restart gitea
+      ansible.builtin.systemd:
+        name: gitea
+        state: restarted
 
 - name: Configure Grafana Generic OAuth (Keycloak) and Tempo HTTPS Datasource on obs-01
   hosts: observability
@@ -335,15 +463,60 @@
         mode: "0644"
       notify: Restart observability stack
 
+    - name: Load platform credentials on controller for Grafana
+      delegate_to: localhost
+      become: false
+      ansible.builtin.slurp:
+        src: "{{ playbook_dir }}/../../../secrets/platform_creds.env"
+      register: obs_platform_creds_slurp
+      no_log: true
+
     - name: Configure Grafana OIDC environment in docker-compose.yml
       vars:
         grafana_oidc_secret: "{{ (oidc_env_slurp.content | b64decode | regex_findall('GRAFANA_OIDC_SECRET=(.*)') | first) | trim }}"
+        grafana_admin_password: "{{ (obs_platform_creds_slurp.content | b64decode | regex_findall('GRAFANA_ADMIN_PASSWORD=(.*)') | first) | trim }}"
       ansible.builtin.template:
         src: "{{ playbook_dir }}/../roles/observability_core/templates/docker-compose.yml.j2"
         dest: /opt/observability/docker-compose.yml
         mode: "0600"
       no_log: true
       notify: Restart observability stack
+
+    - name: Flush Grafana restart before creating personal admin user
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure personal admin user (rm7) exists in Grafana
+      vars:
+        gf_admin_pass: "{{ (obs_platform_creds_slurp.content | b64decode | regex_findall('GRAFANA_ADMIN_PASSWORD=(.*)') | first) | trim }}"
+        rm7_user: "{{ (obs_platform_creds_slurp.content | b64decode | regex_findall('RM7_USER=(.*)') | first) | trim }}"
+        rm7_pass: "{{ (obs_platform_creds_slurp.content | b64decode | regex_findall('RM7_PASSWORD=(.*)') | first) | trim }}"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        for i in $(seq 1 20); do
+          curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1 && break
+          sleep 2
+        done
+        UID_GF=$(curl -fsS -u "admin:{{ gf_admin_pass }}" "http://127.0.0.1:3000/api/users/lookup?loginOrEmail={{ rm7_user }}" 2>/dev/null | jq -r '.id // empty' || true)
+        if [ -z "${UID_GF}" ]; then
+          RESP=$(curl -fsS -u "admin:{{ gf_admin_pass }}" -H "Content-Type: application/json" \
+            -d "{\"name\":\"Rajabali Rahimov\",\"email\":\"rm7@lab.rm.se\",\"login\":\"{{ rm7_user }}\",\"password\":\"{{ rm7_pass }}\"}" \
+            http://127.0.0.1:3000/api/admin/users)
+          UID_GF=$(echo "${RESP}" | jq -r '.id')
+          echo "CREATED"
+        else
+          if ! curl -fsS -u "{{ rm7_user }}:{{ rm7_pass }}" http://127.0.0.1:3000/api/user >/dev/null 2>&1; then
+            curl -fsS -u "admin:{{ gf_admin_pass }}" -X PUT -H "Content-Type: application/json" \
+              -d "{\"password\":\"{{ rm7_pass }}\"}" \
+              "http://127.0.0.1:3000/api/admin/users/${UID_GF}/password" >/dev/null
+          fi
+        fi
+        curl -fsS -u "admin:{{ gf_admin_pass }}" -X PUT -H "Content-Type: application/json" \
+          -d '{"isGrafanaAdmin":true}' \
+          "http://127.0.0.1:3000/api/admin/users/${UID_GF}/permissions" >/dev/null
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
   handlers:
     - name: Restart observability stack
       ansible.builtin.shell: |

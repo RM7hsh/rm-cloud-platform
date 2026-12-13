@@ -386,7 +386,13 @@
         fi
         if ! is_deployed trivy-operator trivy-system; then
           helm upgrade --install trivy-operator aqua/trivy-operator --namespace trivy-system --create-namespace \
-            --set "nodeCollector.tolerations[0].operator=Exists" --wait --timeout 10m
+            --set "nodeCollector.tolerations[0].operator=Exists" \
+            --set operator.scanJobsConcurrentLimit=1 \
+            --set operator.scanJobsRetryDelay=60s \
+            --set trivy.resources.requests.cpu=50m \
+            --set trivy.resources.limits.cpu=300m \
+            --set trivy.resources.limits.memory=512Mi \
+            --wait --timeout 10m
         fi
         if ! is_deployed tetragon kube-system; then
           helm upgrade --install tetragon cilium/tetragon --namespace kube-system --wait --timeout 10m

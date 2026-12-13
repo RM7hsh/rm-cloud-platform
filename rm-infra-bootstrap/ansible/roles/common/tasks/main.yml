@@ -36,7 +36,7 @@
 - name: Flush DNS configuration before apt operations
   ansible.builtin.meta: flush_handlers
 
-- name: Stop and disable unattended-upgrades timers to avoid apt locks
+- name: Stop and disable unnecessary background daemons inside QEMU VMs
   ansible.builtin.systemd:
     name: "{{ item }}"
     state: stopped
@@ -45,6 +45,22 @@
     - unattended-upgrades
     - apt-daily.timer
     - apt-daily-upgrade.timer
+    - fwupd.service
+    - fwupd-refresh.timer
+    - ModemManager.service
+    - multipathd.service
+    - multipathd.socket
+    - udisks2.service
+    - packagekit.service
+    - motd-news.timer
+  failed_when: false
+  when: ansible_os_family == "Debian"
+
+- name: Disable Ubuntu release-upgrade checks (check-new-relea CPU spikes)
+  ansible.builtin.replace:
+    path: /etc/update-manager/release-upgrades
+    regexp: '^Prompt=.*'
+    replace: 'Prompt=never'
   failed_when: false
   when: ansible_os_family == "Debian"
 
