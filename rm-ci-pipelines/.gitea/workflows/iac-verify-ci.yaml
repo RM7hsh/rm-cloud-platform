@@ -1,0 +1,26 @@
+name: Reusable IaC Verification CI
+
+on:
+  workflow_call:
+
+jobs:
+  verify-iac:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Grafana dashboard JSON schemas
+        run: |
+          for f in rm-sre-toolkit/dashboards/*.json; do
+            jq . "$f" >/dev/null
+          done
+      - name: Ansible playbook syntax check
+        run: |
+          cd rm-infra-bootstrap/ansible
+          for pb in playbooks/*.yml; do
+            ansible-playbook -i inventory/hosts.yml --syntax-check "$pb"
+          done
+      - name: OpenTofu formatting & validation
+        run: |
+          for dir in rm-infra-bootstrap/tofu/01-core-infra rm-infra-bootstrap/tofu/02-k8s-cluster; do
+            tofu -chdir="$dir" fmt -check -recursive
+          done

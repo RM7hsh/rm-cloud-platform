@@ -361,6 +361,7 @@
           kubectl -n rook-ceph rollout status deployment/rook-ceph-operator --timeout=120s || true
           echo "CHANGED"
         fi
+        kubectl apply -f "{{ k8s_platform_dir }}/platform/snapshot-crds/"
         kubectl apply -f "{{ k8s_platform_dir }}/platform/rook-ceph/ceph-cluster-and-s3.yaml"
         PHASE=$(kubectl -n rook-ceph get cephcluster rook-ceph -o jsonpath='{.status.phase}' || true)
         if [ "${PHASE}" != "Ready" ]; then

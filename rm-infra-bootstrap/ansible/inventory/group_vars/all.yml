@@ -10,6 +10,7 @@ openbao_ip: "192.168.77.236"
 nora_ip: "192.168.77.237"
 gitea_ip: "192.168.77.238"
 obs_ip: "192.168.77.239"
+wiki_ip: "192.168.77.240"
 legacy_dns_ip: "192.168.77.7"
 
 # Service FQDNs
@@ -22,6 +23,7 @@ victoria_logs_fqdn: "vlogs.lab.rm.se"
 argocd_fqdn: "argocd.lab.rm.se"
 keycloak_fqdn: "auth.lab.rm.se"
 hubble_fqdn: "hubble.lab.rm.se"
+wiki_fqdn: "wiki.lab.rm.se"
 s3_fqdn: "s3.lab.rm.se"
 
 # Pinned Software Versions (Nov 2026)

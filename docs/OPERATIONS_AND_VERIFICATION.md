@@ -13,7 +13,7 @@
 
 | Сервис | URL / Адрес | Логин / Пользователь | Где хранится пароль / токен / способ входа |
 |---|---|---|---|
-| **RM Wiki (Документация и курс)** | `https://wiki.lab.rm.se` | Без авторизации (внутри LAN/VPN) | Внутрикластерный портал MkDocs Material (развёрнут через ArgoCD `rm-wiki`) |
+| **RM Wiki (BookStack на `wiki-01`)** | `https://wiki.lab.rm.se` | `rm7@lab.rm.se` / **Keycloak OIDC** (`rm7`, `rm-eng`, `rm-dev`, `rm-jr`) | Внешняя ВМ `wiki-01` (`.240`), MariaDB + BookStack (`WIKI_DB_PASSWORD`, `WIKI_APP_KEY` в `secrets/platform_creds.env`), ролевая матрица `Admin`/`Editor`/`Viewer` из групп Keycloak |
 | **Keycloak SSO (IdP)** | `https://auth.lab.rm.se` | `admin` / `rm7` (`master`), `rm-sre` / `rm7` (`rm-cloud`) | HA PostgreSQL (`keycloak-pg`). Пароли в `secrets/platform_creds.env` (`KEYCLOAK_ADMIN_PASSWORD`, `RM7_PASSWORD`) и `secrets/oidc.env` (`SRE_USER`, `SRE_PASSWORD`). Саморегистрация отключена |
 | **ArgoCD** | `https://argocd.lab.rm.se` | `admin` / кнопка **Log in via Keycloak** (`rm7`, `rm-sre`) | Локальный `admin`: `ARGOCD_ADMIN_PASSWORD` в `secrets/platform_creds.env`. SSO: через Keycloak (`rm7` / `rm-sre`) |
 | **Grafana** | `https://grafana.lab.rm.se` | `admin` / `rm7` / **Sign in with Keycloak** | `GRAFANA_ADMIN_PASSWORD` и `RM7_PASSWORD` в `secrets/platform_creds.env`; OIDC через Keycloak (`GF_USERS_ALLOW_SIGN_UP=false`) |
@@ -126,8 +126,9 @@ kubectl -n telemetry rollout status deploy/telemetry-api --timeout=90s
 dig +short @192.168.77.236 git.lab.rm.se wiki.lab.rm.se auth.lab.rm.se server5.rm.se
 
 # 5. Проверка внутреннего Wiki-портала и Keycloak
-curl -fsSI https://wiki.lab.rm.se/ | head -n 5
+curl -fsSI https://wiki.lab.rm.se/login | head -n 5
 curl -fsS https://auth.lab.rm.se/realms/rm-cloud/.well-known/openid-configuration | jq '{issuer, end_session_endpoint}'
+python3 ~/rm-cloud-platform/rm-sre-toolkit/tests/test_platform_e2e.py
 ```
 
 ### Шаг 5. Юнит-тесты Go-сервиса и валидация IaC

@@ -51,6 +51,14 @@ locals {
       ip_cidr   = "192.168.77.239/24"
       tags      = ["rm-cloud", "observability", "victoria", "grafana"]
     }
+    "wiki-01" = {
+      vm_id     = 9107
+      cores     = 4
+      memory_mb = 4096
+      disk_gb   = 40
+      ip_cidr   = "192.168.77.240/24"
+      tags      = ["rm-cloud", "wiki", "bookstack"]
+    }
   }
 }
 

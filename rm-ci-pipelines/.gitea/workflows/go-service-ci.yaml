@@ -1,0 +1,68 @@
+name: Reusable Go Microservice CI/CD
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        required: true
+        type: string
+      chart_path:
+        required: false
+        type: string
+        default: ""
+      go_version:
+        required: false
+        type: string
+        default: "1.25"
+      registry:
+        required: false
+        type: string
+        default: "git.lab.rm.se"
+    secrets:
+      COSIGN_KEY:
+        required: false
+      COSIGN_PASSWORD:
+        required: false
+
+jobs:
+  unit-and-lint:
+    runs-on: ubuntu-latest
+    env:
+      GOPROXY: "http://192.168.77.237:4000/proxy/go,direct"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+      - name: Go vet & unit tests (-race)
+        run: |
+          go vet ./...
+          go test -race -coverprofile=coverage.out -v ./...
+      - name: Helm lint (if chart present)
+        if: ${{ inputs.chart_path != '' }}
+        run: helm lint "${{ inputs.chart_path }}"
+
+  build-scan-push:
+    needs: unit-and-lint
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push rootless OCI image via Kaniko + NORA cache
+        run: |
+          TAG="${GITHUB_SHA::8}"
+          /kaniko/executor \
+            --context="${PWD}" \
+            --dockerfile="${PWD}/Dockerfile" \
+            --destination="${{ inputs.registry }}/${{ inputs.image_name }}:${TAG}" \
+            --destination="${{ inputs.registry }}/${{ inputs.image_name }}:latest" \
+            --registry-mirror="192.168.77.237:4000" \
+            --cache=true
+      - name: Trivy CRITICAL vulnerability gate
+        run: trivy image --exit-code 1 --severity CRITICAL "${{ inputs.registry }}/${{ inputs.image_name }}:${GITHUB_SHA::8}"
+      - name: Sign OCI image with Cosign (when key provided)
+        if: ${{ secrets.COSIGN_KEY != '' }}
+        env:
+          COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: cosign sign --yes --key env://COSIGN_KEY "${{ inputs.registry }}/${{ inputs.image_name }}:${GITHUB_SHA::8}"

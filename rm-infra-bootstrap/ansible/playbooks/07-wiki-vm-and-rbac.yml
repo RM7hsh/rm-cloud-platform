@@ -1,0 +1,373 @@
+---
+- name: Bootstrap wiki-01 VM (common hardening + BookStack + MariaDB)
+  hosts: wiki_server
+  become: true
+  pre_tasks:
+    - name: Point wiki-01 netplan DNS to CoreDNS (192.168.77.236)
+      ansible.builtin.replace:
+        path: /etc/netplan/50-cloud-init.yaml
+        regexp: '192\.168\.77\.7'
+        replace: "{{ core_dns_ip }}"
+      register: wiki_netplan
+    - name: Apply netplan on wiki-01
+      ansible.builtin.command: netplan apply
+      when: wiki_netplan.changed
+      changed_when: true
+  roles:
+    - common
+    - wiki_bookstack
+
+- name: Update CoreDNS, OpenBao metrics listener, and Observability vmagent targets + Grafana RBAC
+  hosts: core_infra:observability
+  become: true
+  tasks:
+    - name: Update CoreDNS lab.hosts for wiki-01
+      when: inventory_hostname in groups['core_infra']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2"
+        dest: /etc/coredns/lab.hosts
+        mode: "0644"
+      notify: Restart coredns
+
+    - name: Update OpenBao listener telemetry config
+      when: inventory_hostname in groups['core_infra']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/openbao/templates/openbao.hcl.j2"
+        dest: /etc/openbao/openbao.hcl
+        owner: openbao
+        group: openbao
+        mode: "0640"
+      register: openbao_hcl_upd
+
+    - name: Restart and unseal OpenBao if config changed
+      when: inventory_hostname in groups['core_infra'] and openbao_hcl_upd.changed
+      ansible.builtin.shell: |
+        set -euo pipefail
+        systemctl restart openbao
+        sleep 3
+      args:
+        executable: /bin/bash
+
+    - name: Load secrets on controller for obs-01 Grafana RBAC
+      when: inventory_hostname in groups['observability']
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      delegate_to: localhost
+      become: false
+      register: obs_rbac_slurp
+      no_log: true
+      loop:
+        - "{{ playbook_dir }}/../../../secrets/oidc.env"
+        - "{{ playbook_dir }}/../../../secrets/platform_creds.env"
+
+    - name: Update vmagent.yml with wiki-01 node_exporter target
+      when: inventory_hostname in groups['observability']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/observability_core/templates/vmagent.yml.j2"
+        dest: /opt/observability/vmagent.yml
+        mode: "0644"
+      notify: Restart vmagent
+
+    - name: Update Grafana docker-compose RBAC role mapping
+      when: inventory_hostname in groups['observability']
+      vars:
+        oidc_raw: "{{ obs_rbac_slurp.results[0].content | b64decode }}"
+        creds_raw: "{{ obs_rbac_slurp.results[1].content | b64decode }}"
+        grafana_oidc_secret: "{{ (oidc_raw | regex_findall('GRAFANA_OIDC_SECRET=(.*)') | first) | trim }}"
+        grafana_admin_password: "{{ (creds_raw | regex_findall('GRAFANA_ADMIN_PASSWORD=(.*)') | first) | trim }}"
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/observability_core/templates/docker-compose.yml.j2"
+        dest: /opt/observability/docker-compose.yml
+        mode: "0600"
+      no_log: true
+      notify: Restart grafana
+
+    - name: Copy all Grafana dashboards from rm-sre-toolkit
+      when: inventory_hostname in groups['observability']
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/opt/observability/grafana-provisioning/dashboards/{{ item | basename }}"
+        owner: "472"
+        group: "472"
+        mode: "0644"
+      with_fileglob:
+        - "{{ playbook_dir }}/../../../rm-sre-toolkit/dashboards/*.json"
+  handlers:
+    - name: Restart coredns
+      ansible.builtin.systemd:
+        name: coredns
+        state: restarted
+    - name: Restart vmagent
+      ansible.builtin.shell: cd /opt/observability && docker compose restart vmagent
+      args:
+        executable: /bin/bash
+    - name: Restart grafana
+      ansible.builtin.shell: cd /opt/observability && docker compose up -d grafana
+      args:
+        executable: /bin/bash
+
+- name: Configure Keycloak RBAC Tiers, BookStack OIDC, ArgoCD RBAC, and Gitea Orgs/Pipelines
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    root_dir: "{{ playbook_dir }}/../../.."
+    kubeconfig_path: "{{ playbook_dir }}/../../../secrets/kubeconfig"
+    realm_name: "rm-cloud"
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  tasks:
+    - name: Unseal OpenBao if restarted
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if curl -sS http://192.168.77.236:8200/v1/sys/health | jq -e '.sealed == true' >/dev/null 2>&1; then
+          for k in $(jq -r '.unseal_keys_b64[0:2][]' "{{ root_dir }}/secrets/openbao_init.json"); do
+            curl -fsS -X POST http://192.168.77.236:8200/v1/sys/unseal -d "{\"key\":\"${k}\"}" >/dev/null
+          done
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Provision Keycloak RBAC Groups (engineers, developers, juniors), Users, and BookStack Client
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set -a
+        source "{{ root_dir }}/secrets/oidc.env"
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
+
+        kubectl -n identity port-forward svc/keycloak 18082:8080 >/tmp/kc-pf-07.log 2>&1 &
+        PF_PID=$!
+        trap 'kill ${PF_PID} >/dev/null 2>&1 || true' EXIT
+        for i in $(seq 1 30); do
+          curl -fsS http://127.0.0.1:18082/realms/master/.well-known/openid-configuration >/dev/null 2>&1 && break
+          sleep 2
+        done
+
+        KC_URL="http://127.0.0.1:18082"
+        TOKEN=$(curl -fsS -X POST "${KC_URL}/realms/master/protocol/openid-connect/token" \
+          -d "client_id=admin-cli" \
+          -d "username=${KEYCLOAK_ADMIN_USER}" \
+          -d "password=${KEYCLOAK_ADMIN_PASSWORD}" \
+          -d "grant_type=password" | jq -r '.access_token')
+        AUTH="Authorization: Bearer ${TOKEN}"
+
+        GROUPS_SCOPE_ID=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/client-scopes" | jq -r '.[] | select(.name=="groups") | .id')
+
+        declare -A GRP_IDS
+        for grp in platform-admins engineers developers juniors sre-readonly; do
+          gid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=${grp}" | jq -r ".[] | select(.name==\"${grp}\") | .id // empty")
+          if [ -z "${gid}" ]; then
+            curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"name\":\"${grp}\"}" "${KC_URL}/admin/realms/{{ realm_name }}/groups"
+            gid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/groups?search=${grp}" | jq -r ".[] | select(.name==\"${grp}\") | .id")
+          fi
+          GRP_IDS["${grp}"]="${gid}"
+        done
+
+        ensure_user_groups() {
+          local uname="$1" upass="$2" email="$3" fname="$4" lname="$5" grp_list="$6"
+          local uid
+          uid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${uname}&exact=true" | jq -r ".[0].id // empty")
+          if [ -z "${uid}" ]; then
+            curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"username\":\"${uname}\",\"enabled\":true,\"email\":\"${email}\",\"emailVerified\":true,\"firstName\":\"${fname}\",\"lastName\":\"${lname}\",\"requiredActions\":[]}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/users"
+            uid=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users?username=${uname}&exact=true" | jq -r ".[0].id")
+          else
+            curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"enabled\":true,\"email\":\"${email}\",\"emailVerified\":true,\"firstName\":\"${fname}\",\"lastName\":\"${lname}\",\"requiredActions\":[]}" \
+              "${KC_URL}/admin/realms/{{ realm_name }}/users/${uid}"
+          fi
+          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" \
+            -d "{\"type\":\"password\",\"value\":\"${upass}\",\"temporary\":false}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/users/${uid}/reset-password"
+          IFS=',' read -ra GLIST <<< "${grp_list}"
+          for g in "${GLIST[@]}"; do
+            curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/users/${uid}/groups/${GRP_IDS[${g}]}"
+          done
+        }
+
+        ensure_user_groups "${RM7_USER}"    "${RM7_PASSWORD}"    "rm7@lab.rm.se"    "Rajabali"  "Rahimov"    "platform-admins,engineers"
+        ensure_user_groups "${SRE_USER}"    "${SRE_PASSWORD}"    "sre@lab.rm.se"    "RM"        "SRE"        "platform-admins,engineers"
+        ensure_user_groups "${RM_ENG_USER}" "${RM_ENG_PASSWORD}" "rm-eng@lab.rm.se" "Lead"      "Engineer"   "engineers"
+        ensure_user_groups "${RM_DEV_USER}" "${RM_DEV_PASSWORD}" "rm-dev@lab.rm.se" "App"       "Developer"  "developers"
+        ensure_user_groups "${RM_JR_USER}"  "${RM_JR_PASSWORD}"  "rm-jr@lab.rm.se"  "Junior"    "Specialist" "juniors"
+
+        # Register BookStack OIDC client
+        existing=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients?clientId=bookstack" | jq -r '.[0].id // empty')
+        payload=$(jq -n --arg sec "${BOOKSTACK_OIDC_SECRET}" '{
+          clientId: "bookstack",
+          enabled: true,
+          clientAuthenticatorType: "client-secret",
+          secret: $sec,
+          standardFlowEnabled: true,
+          directAccessGrantsEnabled: true,
+          redirectUris: ["https://wiki.lab.rm.se/oidc/callback", "https://*.lab.rm.se/*"],
+          webOrigins: ["+"],
+          protocol: "openid-connect",
+          fullScopeAllowed: true
+        }')
+        if [ -z "${existing}" ]; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/clients"
+          existing=$(curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients?clientId=bookstack" | jq -r '.[0].id')
+        else
+          curl -fsS -X PUT -H "${AUTH}" -H "Content-Type: application/json" -d "${payload}" \
+            "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}"
+        fi
+        curl -fsS -X PUT -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/default-client-scopes/${GROUPS_SCOPE_ID}" || true
+        if ! curl -fsS -H "${AUTH}" "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models" | jq -e '.[] | select(.name=="groups")' >/dev/null 2>&1; then
+          curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+            -d '{"name":"groups","protocol":"openid-connect","protocolMapper":"oidc-group-membership-mapper","config":{"full.path":"false","id.token.claim":"true","access.token.claim":"true","claim.name":"groups","userinfo.token.claim":"true"}}' \
+            "${KC_URL}/admin/realms/{{ realm_name }}/clients/${existing}/protocol-mappers/models"
+        fi
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true
+
+    - name: Configure ArgoCD RBAC Policy (engineers=admin, developers=telemetry sync, juniors=readonly)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cat <<'EOF' > /tmp/argocd-rbac-cm-patch.yaml
+        data:
+          policy.default: role:''
+          policy.csv: |
+            g, platform-admins, role:admin
+            g, engineers, role:admin
+            p, role:developer, applications, get, *, allow
+            p, role:developer, applications, sync, */telemetry-api, allow
+            p, role:developer, logs, get, *, allow
+            g, developers, role:developer
+            g, juniors, role:readonly
+            g, sre-readonly, role:readonly
+          scopes: '[groups, email]'
+        EOF
+        kubectl -n argocd patch configmap argocd-rbac-cm --patch-file /tmp/argocd-rbac-cm-patch.yaml
+        rm -f /tmp/argocd-rbac-cm-patch.yaml
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Provision Gitea Organizations (platform-ops, ci-pipelines, app-dev, juniors-sandbox), Teams, Users & Pipelines Repo
+      ansible.builtin.shell: |
+        set -euo pipefail
+        set -a
+        source "{{ root_dir }}/secrets/oidc.env"
+        source "{{ root_dir }}/secrets/gitea.env"
+        source "{{ root_dir }}/secrets/platform_creds.env"
+        set +a
+        API="http://192.168.77.238:3000/api/v1"
+        HDR=(-H "Authorization: token ${GITEA_TOKEN}" -H "Content-Type: application/json")
+
+        ensure_gitea_user() {
+          local u="$1" p="$2" email="$3" is_admin="$4"
+          if ! curl -fsS "${HDR[@]}" "${API}/users/${u}" >/dev/null 2>&1; then
+            curl -fsS -X POST "${HDR[@]}" -d "{\"username\":\"${u}\",\"email\":\"${email}\",\"password\":\"${p}\",\"must_change_password\":false,\"send_notify\":false}" "${API}/admin/users" >/dev/null
+          fi
+          curl -fsS -X PATCH "${HDR[@]}" -d "{\"login_name\":\"${u}\",\"email\":\"${email}\",\"password\":\"${p}\",\"admin\":${is_admin},\"must_change_password\":false,\"active\":true}" "${API}/admin/users/${u}" >/dev/null
+        }
+        ensure_gitea_user "${RM_ENG_USER}" "${RM_ENG_PASSWORD}" "rm-eng@lab.rm.se" true
+        ensure_gitea_user "${RM_DEV_USER}" "${RM_DEV_PASSWORD}" "rm-dev@lab.rm.se" false
+        ensure_gitea_user "${RM_JR_USER}"  "${RM_JR_PASSWORD}"  "rm-jr@lab.rm.se"  false
+
+        ensure_org() {
+          local org="$1" vis="$2" desc="$3"
+          if ! curl -fsS "${HDR[@]}" "${API}/orgs/${org}" >/dev/null 2>&1; then
+            curl -fsS -X POST "${HDR[@]}" -d "{\"username\":\"${org}\",\"visibility\":\"${vis}\",\"description\":\"${desc}\"}" "${API}/orgs" >/dev/null
+          fi
+        }
+        ensure_org "platform-ops"    "limited" "Engineers only: IaC, K8s GitOps & Platform Ops"
+        ensure_org "ci-pipelines"    "public"  "Shared reusable CI/CD workflows (write=Engineers, read=All)"
+        ensure_org "app-dev"         "limited" "Application services (PR workflow, protected main)"
+        ensure_org "juniors-sandbox" "limited" "Onboarding & lab exercises for Junior specialists"
+
+        ensure_team() {
+          local org="$1" name="$2" perm="$3" can_create="$4"
+          local tid
+          tid=$(curl -fsS "${HDR[@]}" "${API}/orgs/${org}/teams" | jq -r ".[] | select(.name==\"${name}\") | .id // empty")
+          local body
+          body=$(jq -n --arg n "$name" --arg p "$perm" --argjson cc "$can_create" '{
+            name: $n,
+            permission: $p,
+            includes_all_repositories: true,
+            can_create_org_repo: $cc,
+            units: ["repo.code","repo.issues","repo.pulls","repo.actions","repo.releases"]
+          }')
+          if [ -z "${tid}" ]; then
+            tid=$(curl -fsS -X POST "${HDR[@]}" -d "${body}" "${API}/orgs/${org}/teams" | jq -r '.id')
+          else
+            curl -fsS -X PATCH "${HDR[@]}" -d "${body}" "${API}/teams/${tid}" >/dev/null
+          fi
+          echo "${tid}"
+        }
+
+        add_member() {
+          local tid="$1" uname="$2"
+          curl -fsS -X PUT "${HDR[@]}" "${API}/teams/${tid}/members/${uname}" >/dev/null || true
+        }
+
+        # Engineers team -> owner/admin on all orgs
+        for org in platform-ops ci-pipelines app-dev juniors-sandbox; do
+          T_ENG=$(ensure_team "${org}" "engineers" "admin" true)
+          add_member "${T_ENG}" "${RM7_USER}"
+          add_member "${T_ENG}" "${SRE_USER}"
+          add_member "${T_ENG}" "${RM_ENG_USER}"
+        done
+
+        # Developers: read on ci-pipelines, write on app-dev & juniors-sandbox, no access to platform-ops
+        T_CI_DEV=$(ensure_team "ci-pipelines" "developers" "read" false)
+        add_member "${T_CI_DEV}" "${RM_DEV_USER}"
+        T_APP_DEV=$(ensure_team "app-dev" "developers" "write" true)
+        add_member "${T_APP_DEV}" "${RM_DEV_USER}"
+        T_JR_DEV=$(ensure_team "juniors-sandbox" "developers" "write" true)
+        add_member "${T_JR_DEV}" "${RM_DEV_USER}"
+
+        # Juniors: read on ci-pipelines & app-dev, write on juniors-sandbox ONLY
+        T_CI_JR=$(ensure_team "ci-pipelines" "juniors" "read" false)
+        add_member "${T_CI_JR}" "${RM_JR_USER}"
+        T_APP_JR=$(ensure_team "app-dev" "juniors" "read" false)
+        add_member "${T_APP_JR}" "${RM_JR_USER}"
+        T_SANDBOX_JR=$(ensure_team "juniors-sandbox" "juniors" "write" false)
+        add_member "${T_SANDBOX_JR}" "${RM_JR_USER}"
+
+        ensure_repo_push() {
+          local org="$1" rname="$2" priv="$3" src_dir="$4"
+          if ! curl -fsS "${HDR[@]}" "${API}/repos/${org}/${rname}" >/dev/null 2>&1; then
+            curl -fsS -X POST "${HDR[@]}" -d "{\"name\":\"${rname}\",\"private\":${priv}}" "${API}/orgs/${org}/repos" >/dev/null
+          fi
+          if [ -n "${src_dir}" ] && [ -d "${src_dir}" ]; then
+            TMPD=$(mktemp -d)
+            cp -a "${src_dir}/." "${TMPD}/"
+            rm -rf "${TMPD}/.git" "${TMPD}/secrets"
+            cd "${TMPD}"
+            git init -b main >/dev/null
+            git config user.name "rm-admin"
+            git config user.email "admin@lab.rm.se"
+            git add .
+            git commit -m "Sync automated platform repo" >/dev/null 2>&1 || true
+            git push -f "http://${GITEA_USER}:${GITEA_TOKEN}@192.168.77.238:3000/${org}/${rname}.git" main >/dev/null 2>&1
+            rm -rf "${TMPD}"
+          fi
+        }
+
+        ensure_repo_push "ci-pipelines"    "pipelines"            false "{{ root_dir }}/rm-ci-pipelines"
+        ensure_repo_push "app-dev"         "rm-telemetry-service" true  "{{ root_dir }}/rm-telemetry-service"
+        ensure_repo_push "rm-cloud"        "rm-telemetry-service" false "{{ root_dir }}/rm-telemetry-service"
+        ensure_repo_push "platform-ops"    "rm-infra-bootstrap"   true  "{{ root_dir }}/rm-infra-bootstrap"
+        ensure_repo_push "platform-ops"    "rm-k8s-platform"      true  "{{ root_dir }}/rm-k8s-platform"
+        ensure_repo_push "juniors-sandbox" "training-labs"        true  ""
+
+        # Protect main branch on app-dev/rm-telemetry-service (require PR, block direct push)
+        if ! curl -fsS "${HDR[@]}" "${API}/repos/app-dev/rm-telemetry-service/branch_protections" | jq -e '.[] | select(.branch_name=="main")' >/dev/null 2>&1; then
+          curl -fsS -X POST "${HDR[@]}" \
+            -d '{"branch_name":"main","enable_push":false,"enable_force_push":false,"required_approvals":1,"block_on_rejected_reviews":true,"dismiss_stale_approvals":true}' \
+            "${API}/repos/app-dev/rm-telemetry-service/branch_protections" >/dev/null
+        fi
+      args:
+        executable: /bin/bash
+      no_log: true
+      changed_when: true

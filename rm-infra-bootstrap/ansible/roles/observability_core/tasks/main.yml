@@ -48,11 +48,13 @@
 
 - name: Copy Grafana dashboards-as-code from rm-sre-toolkit
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../../rm-sre-toolkit/dashboards/rm-cloud-overview.json"
-    dest: /opt/observability/grafana-provisioning/dashboards/rm-cloud-overview.json
+    src: "{{ item }}"
+    dest: "/opt/observability/grafana-provisioning/dashboards/{{ item | basename }}"
     owner: "472"
     group: "472"
     mode: "0644"
+  with_fileglob:
+    - "{{ playbook_dir }}/../../../rm-sre-toolkit/dashboards/*.json"
 
 - name: Set Grafana data ownership (uid 472)
   ansible.builtin.file:

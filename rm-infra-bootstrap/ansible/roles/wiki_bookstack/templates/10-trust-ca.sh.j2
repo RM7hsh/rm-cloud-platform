@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -f /rm-cloud-root-ca.crt ]; then
+  mkdir -p /usr/local/share/ca-certificates
+  cp /rm-cloud-root-ca.crt /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
+  chmod 0644 /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
+  update-ca-certificates >/dev/null 2>&1 || cat /rm-cloud-root-ca.crt >> /etc/ssl/certs/ca-certificates.crt
+fi

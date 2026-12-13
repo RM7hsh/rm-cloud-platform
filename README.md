@@ -57,6 +57,7 @@ flowchart LR
 | `nora-01.lab.rm.se` | `9104` (`server5`) | `192.168.77.237` | NORA v1.4.7 pull-through OCI mirror (`containerd` Docker Hub cache) |
 | `git-01.lab.rm.se` | `9105` (`server5`) | `192.168.77.238` | Gitea v28.4.0 Git + OCI Package Registry (`:3000`) |
 | `obs-01.lab.rm.se` | `9106` (`server6`) | `192.168.77.239` | Observability Core (Docker Compose: VictoriaMetrics, VictoriaLogs, vmalert, Alertmanager, Grafana) |
+| `wiki-01.lab.rm.se` | `9107` (`server6`) | `192.168.77.240` | BookStack Wiki + MariaDB (`https://wiki.lab.rm.se`, Keycloak OIDC RBAC, вне K8s) |
 | `k8s-cp-01..03.lab.rm.se` | `9201/9203` (`server5`), `9202` (`server6`) | `192.168.77.241..243` | Kubernetes `v1.37.3` Control Plane (etcd + kube-apiserver) |
 | `k8s-w-01..03.lab.rm.se` | `9211` (`server5`), `9212/9213` (`server6`) | `192.168.77.245..247` | Kubernetes Workers (`x86-64-v3`, Rook-Ceph OSDs, Cilium eBPF) |
 | **Cilium Gateway VIP** | Cilium L2 Pool | `192.168.77.190` | Входной адрес `Gateway/rm-gateway` (`:443`) |

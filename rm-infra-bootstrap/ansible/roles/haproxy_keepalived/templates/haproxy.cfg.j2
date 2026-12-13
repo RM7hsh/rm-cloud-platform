@@ -64,7 +64,7 @@ frontend edge_tls_sni
     tcp-request inspect-delay 5s
     tcp-request content accept if { req_ssl_hello_type 1 }
 
-    acl sni_core_vms req_ssl_sni -i {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }}
+    acl sni_core_vms req_ssl_sni -i {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }} {{ wiki_fqdn }}
     use_backend core_tls_termination_be if sni_core_vms
     default_backend k8s_cilium_gateway_be
 
@@ -84,14 +84,16 @@ frontend core_https_fe
     option forwardfor
     http-request set-header X-Forwarded-Proto https
     http-request set-header X-Forwarded-Port 443
+    http-request set-var(txn.target_host) req.hdr(host),field(1,:)
 
-    acl host_openbao hdr(host) -i {{ openbao_fqdn }}
-    acl host_nora    hdr(host) -i {{ nora_fqdn }}
-    acl host_gitea   hdr(host) -i {{ gitea_fqdn }}
-    acl host_grafana hdr(host) -i {{ grafana_fqdn }}
-    acl host_vm      hdr(host) -i {{ victoria_metrics_fqdn }}
-    acl host_vlogs   hdr(host) -i {{ victoria_logs_fqdn }}
-    acl host_am      hdr(host) -i alertmanager.{{ lab_domain }}
+    acl host_openbao hdr(host),field(1,:) -i {{ openbao_fqdn }}
+    acl host_nora    hdr(host),field(1,:) -i {{ nora_fqdn }}
+    acl host_gitea   hdr(host),field(1,:) -i {{ gitea_fqdn }}
+    acl host_grafana hdr(host),field(1,:) -i {{ grafana_fqdn }}
+    acl host_vm      hdr(host),field(1,:) -i {{ victoria_metrics_fqdn }}
+    acl host_vlogs   hdr(host),field(1,:) -i {{ victoria_logs_fqdn }}
+    acl host_am      hdr(host),field(1,:) -i alertmanager.{{ lab_domain }}
+    acl host_wiki    hdr(host),field(1,:) -i {{ wiki_fqdn }}
 
     use_backend be_openbao if host_openbao
     use_backend be_nora    if host_nora
@@ -100,6 +102,13 @@ frontend core_https_fe
     use_backend be_vm      if host_vm
     use_backend be_vlogs   if host_vlogs
     use_backend be_am      if host_am
+    use_backend be_wiki    if host_wiki
+    # Fallback for HTTP/2 connection coalescing (e.g. auth/argocd/wiki over an open *.lab.rm.se h2 socket)
+    default_backend be_k8s_gateway
+
+backend be_k8s_gateway
+    mode http
+    server cilium_gw 192.168.77.190:443 ssl sni var(txn.target_host) verify none check-ssl check-sni auth.lab.rm.se check
 
 backend be_openbao
     mode http
@@ -130,3 +139,7 @@ backend be_vlogs
 backend be_am
     mode http
     server obs-01 {{ obs_ip }}:9093 check
+
+backend be_wiki
+    mode http
+    server wiki-01 {{ wiki_ip }}:8080 check
