@@ -17,17 +17,26 @@
     - common
     - wiki_bookstack
 
-- name: Update CoreDNS, OpenBao metrics listener, and Observability vmagent targets + Grafana RBAC
-  hosts: core_infra:observability
+- name: Update CoreDNS, HAProxy Edge, OpenBao metrics listener, and Observability vmagent targets + Grafana RBAC
+  hosts: core_infra:edge_lb:observability
   become: true
   tasks:
-    - name: Update CoreDNS lab.hosts for wiki-01
+    - name: Update CoreDNS lab.hosts for wiki-01, ca-portal, podinfo, and dynamic K8s nodes
       when: inventory_hostname in groups['core_infra']
       ansible.builtin.template:
         src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2"
         dest: /etc/coredns/lab.hosts
         mode: "0644"
       notify: Restart coredns
+
+    - name: Update HAProxy config for ca.lab.rm.se and HTTP/2 routing
+      when: inventory_hostname in groups['edge_lb']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/haproxy_keepalived/templates/haproxy.cfg.j2"
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        validate: "haproxy -c -f %s"
+      notify: Reload haproxy
 
     - name: Update OpenBao listener telemetry config
       when: inventory_hostname in groups['core_infra']
@@ -60,7 +69,16 @@
         - "{{ playbook_dir }}/../../../secrets/oidc.env"
         - "{{ playbook_dir }}/../../../secrets/platform_creds.env"
 
-    - name: Update vmagent.yml with wiki-01 node_exporter target
+    - name: Ensure /opt/observability/targets directory exists for Monitoring-as-Code file_sd
+      when: inventory_hostname in groups['observability']
+      ansible.builtin.file:
+        path: /opt/observability/targets
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Update vmagent.yml with cAdvisor & Monitoring-as-Code file_sd targets
       when: inventory_hostname in groups['observability']
       ansible.builtin.template:
         src: "{{ playbook_dir }}/../roles/observability_core/templates/vmagent.yml.j2"
@@ -68,7 +86,15 @@
         mode: "0644"
       notify: Restart vmagent
 
-    - name: Update Grafana docker-compose RBAC role mapping
+    - name: Update Grafana datasources.yml (Tempo tracesToLogsV2 + NodeGraph)
+      when: inventory_hostname in groups['observability']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/observability_core/templates/datasources.yml.j2"
+        dest: /opt/observability/grafana-provisioning/datasources/datasources.yml
+        mode: "0644"
+      notify: Restart grafana
+
+    - name: Update Grafana & vmagent docker-compose.yml
       when: inventory_hostname in groups['observability']
       vars:
         oidc_raw: "{{ obs_rbac_slurp.results[0].content | b64decode }}"
@@ -80,7 +106,7 @@
         dest: /opt/observability/docker-compose.yml
         mode: "0600"
       no_log: true
-      notify: Restart grafana
+      notify: Restart obs stack
 
     - name: Copy all Grafana dashboards from rm-sre-toolkit
       when: inventory_hostname in groups['observability']
@@ -97,12 +123,20 @@
       ansible.builtin.systemd:
         name: coredns
         state: restarted
+    - name: Reload haproxy
+      ansible.builtin.systemd:
+        name: haproxy
+        state: reloaded
     - name: Restart vmagent
-      ansible.builtin.shell: cd /opt/observability && docker compose restart vmagent
+      ansible.builtin.shell: cd /opt/observability && docker compose up -d vmagent && docker compose restart vmagent
       args:
         executable: /bin/bash
     - name: Restart grafana
-      ansible.builtin.shell: cd /opt/observability && docker compose up -d grafana
+      ansible.builtin.shell: cd /opt/observability && docker compose up -d grafana && docker compose restart grafana
+      args:
+        executable: /bin/bash
+    - name: Restart obs stack
+      ansible.builtin.shell: cd /opt/observability && docker compose up -d vmagent grafana
       args:
         executable: /bin/bash
 
@@ -280,20 +314,21 @@
             curl -fsS -X POST "${HDR[@]}" -d "{\"username\":\"${org}\",\"visibility\":\"${vis}\",\"description\":\"${desc}\"}" "${API}/orgs" >/dev/null
           fi
         }
-        ensure_org "platform-ops"    "limited" "Engineers only: IaC, K8s GitOps & Platform Ops"
-        ensure_org "ci-pipelines"    "public"  "Shared reusable CI/CD workflows (write=Engineers, read=All)"
-        ensure_org "app-dev"         "limited" "Application services (PR workflow, protected main)"
+        ensure_org "platform-ops"    "limited" "Engineers only: IaC, K8s GitOps & locked core Ansible roles"
+        ensure_org "monitoring-ops"  "limited" "Declarative Monitoring-as-Code (targets only; depends on read-only ansible-core-roles)"
+        ensure_org "ci-pipelines"    "public"  "Shared reusable DevSecOps CI/CD workflows (write=Engineers, read=All)"
+        ensure_org "app-dev"         "limited" "Application services (per-repo RBAC, PR + CI gates, protected main)"
         ensure_org "juniors-sandbox" "limited" "Onboarding & lab exercises for Junior specialists"
 
         ensure_team() {
-          local org="$1" name="$2" perm="$3" can_create="$4"
+          local org="$1" name="$2" perm="$3" can_create="$4" all_repos="${5:-true}"
           local tid
           tid=$(curl -fsS "${HDR[@]}" "${API}/orgs/${org}/teams" | jq -r ".[] | select(.name==\"${name}\") | .id // empty")
           local body
-          body=$(jq -n --arg n "$name" --arg p "$perm" --argjson cc "$can_create" '{
+          body=$(jq -n --arg n "$name" --arg p "$perm" --argjson cc "$can_create" --argjson all "$all_repos" '{
             name: $n,
             permission: $p,
-            includes_all_repositories: true,
+            includes_all_repositories: $all,
             can_create_org_repo: $cc,
             units: ["repo.code","repo.issues","repo.pulls","repo.actions","repo.releases"]
           }')
@@ -310,29 +345,10 @@
           curl -fsS -X PUT "${HDR[@]}" "${API}/teams/${tid}/members/${uname}" >/dev/null || true
         }
 
-        # Engineers team -> owner/admin on all orgs
-        for org in platform-ops ci-pipelines app-dev juniors-sandbox; do
-          T_ENG=$(ensure_team "${org}" "engineers" "admin" true)
-          add_member "${T_ENG}" "${RM7_USER}"
-          add_member "${T_ENG}" "${SRE_USER}"
-          add_member "${T_ENG}" "${RM_ENG_USER}"
-        done
-
-        # Developers: read on ci-pipelines, write on app-dev & juniors-sandbox, no access to platform-ops
-        T_CI_DEV=$(ensure_team "ci-pipelines" "developers" "read" false)
-        add_member "${T_CI_DEV}" "${RM_DEV_USER}"
-        T_APP_DEV=$(ensure_team "app-dev" "developers" "write" true)
-        add_member "${T_APP_DEV}" "${RM_DEV_USER}"
-        T_JR_DEV=$(ensure_team "juniors-sandbox" "developers" "write" true)
-        add_member "${T_JR_DEV}" "${RM_DEV_USER}"
-
-        # Juniors: read on ci-pipelines & app-dev, write on juniors-sandbox ONLY
-        T_CI_JR=$(ensure_team "ci-pipelines" "juniors" "read" false)
-        add_member "${T_CI_JR}" "${RM_JR_USER}"
-        T_APP_JR=$(ensure_team "app-dev" "juniors" "read" false)
-        add_member "${T_APP_JR}" "${RM_JR_USER}"
-        T_SANDBOX_JR=$(ensure_team "juniors-sandbox" "juniors" "write" false)
-        add_member "${T_SANDBOX_JR}" "${RM_JR_USER}"
+        bind_team_repo() {
+          local tid="$1" org="$2" rname="$3"
+          curl -fsS -X PUT "${HDR[@]}" "${API}/teams/${tid}/repos/${org}/${rname}" >/dev/null || true
+        }
 
         ensure_repo_push() {
           local org="$1" rname="$2" priv="$3" src_dir="$4"
@@ -349,25 +365,87 @@
             git config user.email "admin@lab.rm.se"
             git add .
             git commit -m "Sync automated platform repo" >/dev/null 2>&1 || true
-            git push -f "http://${GITEA_USER}:${GITEA_TOKEN}@192.168.77.238:3000/${org}/${rname}.git" main >/dev/null 2>&1
+            local protected
+            protected=$(curl -fsS "${HDR[@]}" "${API}/repos/${org}/${rname}/branch_protections" 2>/dev/null | jq -r '.[] | select(.branch_name=="main") | .branch_name // empty' || true)
+            if [ -z "${protected}" ]; then
+              git push -f "http://${GITEA_USER}:${GITEA_TOKEN}@192.168.77.238:3000/${org}/${rname}.git" main >/dev/null 2>&1
+            fi
             rm -rf "${TMPD}"
           fi
         }
 
+        # Sync repositories first so granular per-repo team bindings succeed immediately
         ensure_repo_push "ci-pipelines"    "pipelines"            false "{{ root_dir }}/rm-ci-pipelines"
-        ensure_repo_push "app-dev"         "rm-telemetry-service" true  "{{ root_dir }}/rm-telemetry-service"
-        ensure_repo_push "rm-cloud"        "rm-telemetry-service" false "{{ root_dir }}/rm-telemetry-service"
         ensure_repo_push "platform-ops"    "rm-infra-bootstrap"   true  "{{ root_dir }}/rm-infra-bootstrap"
         ensure_repo_push "platform-ops"    "rm-k8s-platform"      true  "{{ root_dir }}/rm-k8s-platform"
+        ensure_repo_push "platform-ops"    "ansible-core-roles"   false "{{ root_dir }}/rm-ansible-core-roles"
+        ensure_repo_push "monitoring-ops"  "infra-monitoring"     false "{{ root_dir }}/rm-infra-monitoring"
+        ensure_repo_push "app-dev"         "rm-telemetry-service" true  "{{ root_dir }}/rm-telemetry-service"
+        ensure_repo_push "rm-cloud"        "rm-telemetry-service" false "{{ root_dir }}/rm-telemetry-service"
         ensure_repo_push "juniors-sandbox" "training-labs"        true  ""
 
-        # Protect main branch on app-dev/rm-telemetry-service (require PR, block direct push)
-        if ! curl -fsS "${HDR[@]}" "${API}/repos/app-dev/rm-telemetry-service/branch_protections" | jq -e '.[] | select(.branch_name=="main")' >/dev/null 2>&1; then
-          curl -fsS -X POST "${HDR[@]}" \
-            -d '{"branch_name":"main","enable_push":false,"enable_force_push":false,"required_approvals":1,"block_on_rejected_reviews":true,"dismiss_stale_approvals":true}' \
-            "${API}/repos/app-dev/rm-telemetry-service/branch_protections" >/dev/null
-        fi
+        # Engineers team -> owner/admin on all orgs
+        for org in platform-ops monitoring-ops ci-pipelines app-dev juniors-sandbox; do
+          T_ENG=$(ensure_team "${org}" "engineers" "admin" true true)
+          add_member "${T_ENG}" "${RM7_USER}"
+          add_member "${T_ENG}" "${SRE_USER}"
+          add_member "${T_ENG}" "${RM_ENG_USER}"
+        done
+
+        # Granular Corporate RBAC (per-repo isolation):
+        # 1) platform-ops: developers get READ-ONLY strictly on ansible-core-roles (no access to infra-bootstrap / k8s-platform)
+        T_CORE_RO=$(ensure_team "platform-ops" "core-roles-consumers" "read" false false)
+        add_member "${T_CORE_RO}" "${RM_DEV_USER}"
+        bind_team_repo "${T_CORE_RO}" "platform-ops" "ansible-core-roles"
+
+        # 2) monitoring-ops: monitoring-maintainers (rm-dev) get WRITE on infra-monitoring only; juniors get READ
+        T_MON_WR=$(ensure_team "monitoring-ops" "monitoring-maintainers" "write" false false)
+        add_member "${T_MON_WR}" "${RM_DEV_USER}"
+        bind_team_repo "${T_MON_WR}" "monitoring-ops" "infra-monitoring"
+        T_MON_JR=$(ensure_team "monitoring-ops" "juniors" "read" false false)
+        add_member "${T_MON_JR}" "${RM_JR_USER}"
+        bind_team_repo "${T_MON_JR}" "monitoring-ops" "infra-monitoring"
+
+        # 3) ci-pipelines: developers & juniors get READ-ONLY (cannot alter shared security gates)
+        T_CI_DEV=$(ensure_team "ci-pipelines" "developers" "read" false true)
+        add_member "${T_CI_DEV}" "${RM_DEV_USER}"
+        T_CI_JR=$(ensure_team "ci-pipelines" "juniors" "read" false true)
+        add_member "${T_CI_JR}" "${RM_JR_USER}"
+
+        # 4) app-dev: strict per-repo team scoping
+        T_TEL_DEV=$(ensure_team "app-dev" "telemetry-devs" "write" false false)
+        add_member "${T_TEL_DEV}" "${RM_DEV_USER}"
+        bind_team_repo "${T_TEL_DEV}" "app-dev" "rm-telemetry-service"
+        T_APP_RO=$(ensure_team "app-dev" "app-readers" "read" false false)
+        add_member "${T_APP_RO}" "${RM_DEV_USER}"
+        add_member "${T_APP_RO}" "${RM_JR_USER}"
+        bind_team_repo "${T_APP_RO}" "app-dev" "podinfo"
+        bind_team_repo "${T_APP_RO}" "app-dev" "rm-telemetry-service"
+
+        # 5) juniors-sandbox: juniors get WRITE only in training-labs
+        T_JR_DEV=$(ensure_team "juniors-sandbox" "developers" "write" true true)
+        add_member "${T_JR_DEV}" "${RM_DEV_USER}"
+        T_SANDBOX_JR=$(ensure_team "juniors-sandbox" "juniors" "write" false false)
+        add_member "${T_SANDBOX_JR}" "${RM_JR_USER}"
+        bind_team_repo "${T_SANDBOX_JR}" "juniors-sandbox" "training-labs"
+
+        # Protect main branches on app-dev & monitoring-ops repos (PR workflow + status check)
+        for rp in "app-dev/rm-telemetry-service" "monitoring-ops/infra-monitoring" "app-dev/podinfo"; do
+          if curl -fsS "${HDR[@]}" "${API}/repos/${rp}" >/dev/null 2>&1; then
+            if ! curl -fsS "${HDR[@]}" "${API}/repos/${rp}/branch_protections" | jq -e '.[] | select(.branch_name=="main")' >/dev/null 2>&1; then
+              curl -fsS -X POST "${HDR[@]}" \
+                -d '{"branch_name":"main","enable_push":false,"enable_force_push":false,"required_approvals":1,"block_on_rejected_reviews":true,"dismiss_stale_approvals":true}' \
+                "${API}/repos/${rp}/branch_protections" >/dev/null || true
+            fi
+          fi
+        done
       args:
         executable: /bin/bash
       no_log: true
       changed_when: true
+
+- name: Deploy lightweight cAdvisor (128Mi) across Docker VMs (obs-01, wiki-01, nora-01)
+  hosts: observability:wiki_server:nora_cache
+  become: true
+  roles:
+    - role: "{{ playbook_dir }}/../../../rm-ansible-core-roles/roles/cadvisor_agent"

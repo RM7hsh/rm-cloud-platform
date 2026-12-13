@@ -33,8 +33,10 @@ services:
       - "8429:8429"
     volumes:
       - /opt/observability/vmagent.yml:/etc/vmagent/vmagent.yml:ro
+      - /opt/observability/targets:/etc/vmagent/targets:ro
     command:
       - "--promscrape.config=/etc/vmagent/vmagent.yml"
+      - "--promscrape.fileSDCheckInterval=15s"
       - "--remoteWrite.url=http://victoriametrics:8428/api/v1/write"
     depends_on:
       - victoriametrics

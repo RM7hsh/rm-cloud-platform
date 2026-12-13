@@ -1,0 +1,5 @@
+---
+roles:
+  - name: rm_ansible_core_roles
+    src: git+https://git.lab.rm.se/platform-ops/ansible-core-roles.git
+    version: main

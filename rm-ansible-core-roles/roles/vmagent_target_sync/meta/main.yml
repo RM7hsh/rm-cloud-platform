@@ -1,0 +1,7 @@
+galaxy_info:
+  role_name: vmagent_target_sync
+  author: rm-platform-ops
+  description: Safely renders declarative file_sd targets for VictoriaMetrics vmagent without modifying core config
+  license: Apache-2.0
+  min_ansible_version: "2.15"
+dependencies: []

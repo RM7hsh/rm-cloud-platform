@@ -1,0 +1,6 @@
+---
+- name: Restart cadvisor
+  ansible.builtin.systemd:
+    name: cadvisor
+    daemon_reload: true
+    state: restarted

@@ -1,0 +1,32 @@
+---
+- name: Ensure vmagent dynamic targets directory exists
+  ansible.builtin.file:
+    path: "{{ vmagent_targets_dir | default('/opt/observability/targets') }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render dynamic host exporter targets JSON for vmagent file_sd
+  ansible.builtin.copy:
+    dest: "{{ vmagent_targets_dir | default('/opt/observability/targets') }}/custom_hosts.json"
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ monitoring_custom_hosts_sd | to_nice_json }}"
+
+- name: Render dynamic HTTP/service metrics targets JSON for vmagent file_sd
+  ansible.builtin.copy:
+    dest: "{{ vmagent_targets_dir | default('/opt/observability/targets') }}/custom_services.json"
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ monitoring_custom_services_sd | to_nice_json }}"
+
+- name: Trigger instant vmagent config reload
+  ansible.builtin.uri:
+    url: "{{ vmagent_reload_url | default('http://127.0.0.1:8429/-/reload') }}"
+    method: POST
+    status_code: [200, 204]
+  changed_when: false
+  failed_when: false

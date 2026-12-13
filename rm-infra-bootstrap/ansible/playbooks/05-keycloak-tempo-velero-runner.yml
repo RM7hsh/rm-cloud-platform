@@ -413,12 +413,20 @@
       no_log: true
       changed_when: true
 
-    - name: Register and deploy Gitea Runner (gitea/runner kubernetes:// mode) in cicd namespace
+    - name: Generate Global Site-wide Gitea Actions runner registration token on git-01
+      ansible.builtin.command:
+        cmd: gitea actions generate-runner-token -c /etc/gitea/app.ini
+      become: true
+      become_user: git
+      delegate_to: git-01
+      register: gitea_global_runner_token
+      no_log: true
+      changed_when: true
+
+    - name: Register and deploy Global DevSecOps Gitea Runner (kubernetes:// mode) in cicd namespace
       ansible.builtin.shell: |
         set -euo pipefail
-        eval "$(cat {{ root_dir }}/secrets/gitea.env)"
-        RUNNER_TOKEN=$(curl -fsS -X POST -H "Authorization: token ${GITEA_TOKEN}" \
-          "http://192.168.77.238:3000/api/v1/orgs/rm-cloud/actions/runners/registration-token" | jq -r '.token')
+        RUNNER_TOKEN="{{ gitea_global_runner_token.stdout | trim }}"
 
         kubectl create namespace cicd --dry-run=client -o yaml | kubectl apply -f -
         cat <<'EOF' | kubectl apply -f -

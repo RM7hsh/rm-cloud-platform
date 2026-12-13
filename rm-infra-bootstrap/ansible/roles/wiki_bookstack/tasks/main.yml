@@ -26,6 +26,7 @@
     - /opt/wiki/db
     - /opt/wiki/config
     - /opt/wiki/custom-cont-init.d
+    - /opt/wiki/ca-portal
 
 - name: Load BookStack OIDC secret & platform creds on controller
   ansible.builtin.slurp:
@@ -70,6 +71,44 @@
     owner: root
     group: root
     mode: "0755"
+
+- name: Publish Root CA certificate (.crt PEM and .cer DER) into CA onboarding portal
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../../secrets/pki/rm-cloud-root-ca.crt"
+    dest: /opt/wiki/ca-portal/rm-cloud-root-ca.crt
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Convert Root CA certificate to Windows DER (.cer) format
+  ansible.builtin.command:
+    cmd: openssl x509 -in /opt/wiki/ca-portal/rm-cloud-root-ca.crt -outform der -out /opt/wiki/ca-portal/rm-cloud-root-ca.cer
+  changed_when: false
+
+- name: Compute SHA-256 checksums for PEM and DER CA files
+  ansible.builtin.shell: |
+    set -euo pipefail
+    PEM_SHA=$(sha256sum /opt/wiki/ca-portal/rm-cloud-root-ca.crt | awk '{print $1}')
+    DER_SHA=$(sha256sum /opt/wiki/ca-portal/rm-cloud-root-ca.cer | awk '{print $1}')
+    echo "${PEM_SHA}|${DER_SHA}"
+  register: ca_portal_sha
+  changed_when: false
+
+- name: Render CA onboarding portal HTML and OS install scripts
+  vars:
+    ca_sha256: "{{ ca_portal_sha.stdout.split('|')[0] | trim }}"
+    ca_der_sha256: "{{ ca_portal_sha.stdout.split('|')[1] | trim }}"
+  ansible.builtin.template:
+    src: "ca-portal/{{ item.src }}"
+    dest: "/opt/wiki/ca-portal/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - { src: "index.html.j2", dest: "index.html" }
+    - { src: "install-linux.sh.j2", dest: "install-linux.sh" }
+    - { src: "install-macos.sh.j2", dest: "install-macos.sh" }
+    - { src: "install-windows.ps1.j2", dest: "install-windows.ps1" }
 
 - name: Deploy BookStack docker-compose.yml
   vars:

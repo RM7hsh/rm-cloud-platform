@@ -30,7 +30,7 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             - name: GITEA_RUNNER_LABELS
-              value: "ubuntu-latest:kubernetes://docker.gitea.com/runner-images:ubuntu-latest"
+              value: "ubuntu-latest:kubernetes://git.lab.rm.se/ci-pipelines/devsecops-runner:1.0.0,devsecops:kubernetes://git.lab.rm.se/ci-pipelines/devsecops-runner:1.0.0"
           resources:
             requests:
               cpu: 100m

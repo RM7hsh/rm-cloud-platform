@@ -29,6 +29,7 @@
     - /opt/observability/grafana-provisioning/dashboards
     - /opt/observability/rules
     - /opt/observability/alertmanager
+    - /opt/observability/targets
 
 - name: Deploy Observability configs (vmagent, rules, alertmanager, grafana datasources, compose)
   ansible.builtin.template:

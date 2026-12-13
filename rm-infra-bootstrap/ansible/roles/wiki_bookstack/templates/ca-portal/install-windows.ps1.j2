@@ -1,0 +1,27 @@
+# RM Cloud Platform — Automated Root CA Installer for Windows PowerShell
+# Usage (Bootstrap first run):
+# [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {$true}; irm https://{{ ca_fqdn }}/install-windows.ps1 | iex
+
+$ErrorActionPreference = "Stop"
+$CaUrl = "https://{{ ca_fqdn }}/rm-cloud-root-ca.cer"
+$ExpectedSha256 = "{{ ca_der_sha256 | upper }}"
+$TempCer = Join-Path $env:TEMP "rm-cloud-root-ca.cer"
+
+[System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+Write-Host "[1/3] Downloading RM Cloud Root CA (.cer)..." -ForegroundColor Cyan
+Invoke-WebRequest -Uri $CaUrl -OutFile $TempCer -UseBasicParsing
+
+$ActualSha256 = (Get-FileHash -Path $TempCer -Algorithm SHA256).Hash.ToUpper()
+if ($ActualSha256 -ne $ExpectedSha256) {
+    throw "SHA-256 verification failed! Expected $ExpectedSha256, got $ActualSha256"
+}
+Write-Host "[OK] SHA-256 verified: $ActualSha256" -ForegroundColor Green
+
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$StorePath = if ($IsAdmin) { "Cert:\LocalMachine\Root" } else { "Cert:\CurrentUser\Root" }
+
+Write-Host "[2/3] Importing certificate into $StorePath..." -ForegroundColor Cyan
+Import-Certificate -FilePath $TempCer -CertStoreLocation $StorePath | Out-Null
+Remove-Item $TempCer -Force -ErrorAction SilentlyContinue
+
+Write-Host "[3/3] Success! All browsers (Edge, Chrome) and PowerShell now trust *.{{ lab_domain }}." -ForegroundColor Green

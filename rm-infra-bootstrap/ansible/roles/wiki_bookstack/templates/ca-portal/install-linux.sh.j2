@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# RM Cloud Platform — Automated Root CA Installer for Linux
+# Supports: Ubuntu / Debian / Astra Linux / RED OS / Rocky / RHEL / ALT Linux
+
+CA_URL="https://{{ ca_fqdn }}/rm-cloud-root-ca.crt"
+EXPECTED_SHA256="{{ ca_sha256 | lower }}"
+TMP_CRT="$(mktemp /tmp/rm-cloud-root-ca.XXXXXX.crt)"
+trap 'rm -f "${TMP_CRT}"' EXIT
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] Run as root / sudo: curl -fsSLk ${CA_URL%/rm-cloud-root-ca.crt}/install-linux.sh | sudo bash"
+  exit 1
+fi
+
+echo "[1/3] Downloading RM Cloud Root CA from ${CA_URL}..."
+curl -fsSLk "${CA_URL}" -o "${TMP_CRT}"
+
+ACTUAL_SHA256="$(sha256sum "${TMP_CRT}" | awk '{print tolower($1)}')"
+if [ "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]; then
+  echo "[ERROR] SHA-256 mismatch! Expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}"
+  exit 1
+fi
+echo "[OK] SHA-256 verified: ${ACTUAL_SHA256}"
+
+echo "[2/3] Installing into OS trust store..."
+if command -v update-ca-certificates >/dev/null 2>&1 && [ -d /usr/local/share/ca-certificates ]; then
+  # Ubuntu / Debian / Astra Linux
+  install -m 0644 "${TMP_CRT}" /usr/local/share/ca-certificates/rm-cloud-root-ca.crt
+  update-ca-certificates
+elif command -v update-ca-trust >/dev/null 2>&1 && [ -d /etc/pki/ca-trust/source/anchors ]; then
+  # RED OS / Rocky / RHEL / ALT Linux (p11-kit)
+  install -m 0644 "${TMP_CRT}" /etc/pki/ca-trust/source/anchors/rm-cloud-root-ca.crt
+  update-ca-trust extract || update-ca-trust
+else
+  echo "[ERROR] Unsupported trust store layout. Manually import ${CA_URL}."
+  exit 1
+fi
+
+echo "[3/3] Verifying HTTPS chain against https://{{ grafana_fqdn }}..."
+if curl -fsSI "https://{{ grafana_fqdn }}" >/dev/null 2>&1; then
+  echo "[SUCCESS] RM Cloud Root CA trusted! Try opening https://wiki.lab.rm.se or https://grafana.lab.rm.se"
+else
+  echo "[WARN] Installed in system trust store; check DNS resolution for *.{{ lab_domain }} if unreachable."
+fi

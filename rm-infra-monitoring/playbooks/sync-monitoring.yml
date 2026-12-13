@@ -1,0 +1,44 @@
+---
+- name: Declarative Monitoring-as-Code Sync (VictoriaMetrics file_sd)
+  hosts: observability
+  become: true
+  vars_files:
+    - ../targets/hosts.yml
+    - ../targets/services.yml
+  pre_tasks:
+    - name: Build file_sd target structures from declarative YAML
+      ansible.builtin.set_fact:
+        monitoring_custom_hosts_sd: >-
+          {%- set out = [] -%}
+          {%- for h in custom_hosts -%}
+            {%- for exp in h.exporters -%}
+              {%- set _ = out.append({
+                "targets": [h.ip ~ ":" ~ (exp.port | string)],
+                "labels": {
+                  "job": exp.name,
+                  "instance_host": h.host,
+                  "role": h.role,
+                  "env": h.env
+                }
+              }) -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}
+        monitoring_custom_services_sd: >-
+          {%- set out = [] -%}
+          {%- for s in custom_services -%}
+            {%- set _ = out.append({
+              "targets": s.targets,
+              "labels": {
+                "job": s.service,
+                "service": s.service,
+                "namespace": s.namespace,
+                "env": s.env,
+                "__metrics_path__": s.metrics_path
+              }
+            }) -%}
+          {%- endfor -%}
+          {{ out }}
+
+  roles:
+    - role: vmagent_target_sync

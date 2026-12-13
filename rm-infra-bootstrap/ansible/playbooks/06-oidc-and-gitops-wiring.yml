@@ -246,8 +246,17 @@
         set -a
         source "{{ oidc_secrets_file }}"
         source "{{ root_dir }}/secrets/platform_creds.env"
+        source "{{ root_dir }}/secrets/gitea.env"
         set +a
         ROOT_CA_FILE="{{ root_dir }}/secrets/pki/rm-cloud-root-ca.crt"
+
+        kubectl -n argocd create secret generic gitea-repo-creds \
+          --from-literal=type=git \
+          --from-literal=url=https://git.lab.rm.se \
+          --from-literal=username="${GITEA_USER}" \
+          --from-literal=password="${GITEA_TOKEN}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+        kubectl -n argocd label secret gitea-repo-creds argocd.argoproj.io/secret-type=repo-creds --overwrite
 
         kubectl -n argocd create configmap argocd-tls-certs-cm \
           --from-file=git.lab.rm.se="${ROOT_CA_FILE}" \

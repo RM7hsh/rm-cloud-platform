@@ -30,22 +30,26 @@ all:
       hosts:
         obs-01.lab.rm.se:
           ansible_host: ${core_vms["obs-01"].ip}
+    wiki_server:
+      hosts:
+        wiki-01.lab.rm.se:
+          ansible_host: 192.168.77.240
     k8s_control_plane:
       hosts:
-        k8s-cp-01.lab.rm.se:
-          ansible_host: ${k8s_vms["k8s-cp-01"].ip}
-        k8s-cp-02.lab.rm.se:
-          ansible_host: ${k8s_vms["k8s-cp-02"].ip}
-        k8s-cp-03.lab.rm.se:
-          ansible_host: ${k8s_vms["k8s-cp-03"].ip}
+%{ for name, vm in k8s_vms ~}
+%{ if startswith(name, "k8s-cp-") ~}
+        ${name}.lab.rm.se:
+          ansible_host: ${vm.ip}
+%{ endif ~}
+%{ endfor ~}
     k8s_workers:
       hosts:
-        k8s-w-01.lab.rm.se:
-          ansible_host: ${k8s_vms["k8s-w-01"].ip}
-        k8s-w-02.lab.rm.se:
-          ansible_host: ${k8s_vms["k8s-w-02"].ip}
-        k8s-w-03.lab.rm.se:
-          ansible_host: ${k8s_vms["k8s-w-03"].ip}
+%{ for name, vm in k8s_vms ~}
+%{ if startswith(name, "k8s-w-") ~}
+        ${name}.lab.rm.se:
+          ansible_host: ${vm.ip}
+%{ endif ~}
+%{ endfor ~}
     k8s_cluster:
       children:
         k8s_control_plane: {}

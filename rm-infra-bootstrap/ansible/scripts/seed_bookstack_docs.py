@@ -102,10 +102,11 @@ def main():
         upsert_page(b3, title, read_file(rel))
 
     # Book 4: Observability, Dashboards, Logs & Next Labs
-    b4 = ensure_book("Курс 3: Наблюдаемость, Дашборды, Логи и Роли", "VictoriaMetrics, VictoriaLogs, Grafana (CPU, Memory, HAProxy HTTP 4xx/5xx), Tempo, анализ логов и дорожная карта.")
+    b4 = ensure_book("Курс 3: Наблюдаемость, Дашборды, Логи и Роли", "VictoriaMetrics, VictoriaLogs, Grafana (CPU, Memory, cAdvisor, HAProxy HTTP 4xx/5xx), Tempo, DevSecOps CI/CD и матрица RBAC.")
     for rel, title in [
         ("wiki/docs/08-observability-sre.md", "8. Мониторинг, логи, трейсы и SRE (Go/k6)"),
         ("wiki/docs/09-next-labs.md", "9. Дорожная карта и следующие лабораторки"),
+        ("wiki/docs/11-devsecops-scaling-ca.md", "11. DevSecOps CI/CD, Root CA (ca.lab.rm.se), cAdvisor и Масштабирование"),
     ]:
         upsert_page(b4, title, read_file(rel))
 

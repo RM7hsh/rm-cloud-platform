@@ -1,0 +1,45 @@
+---
+- name: Deploy lightweight cAdvisor container (128Mi limit, Docker-only)
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/cadvisor.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=RM Cloud Lightweight cAdvisor (128Mi cap)
+      After=docker.service
+      Requires=docker.service
+
+      [Service]
+      Restart=always
+      ExecStartPre=-/usr/bin/docker rm -f cadvisor
+      ExecStart=/usr/bin/docker run --rm --name cadvisor \
+        --cgroupns=host --privileged \
+        --memory=128m --cpus=0.25 \
+        --volume=/:/rootfs:ro \
+        --volume=/var/run:/var/run:ro \
+        --volume=/var/run/docker.sock:/var/run/docker.sock:ro \
+        --volume=/run/containerd/containerd.sock:/run/containerd/containerd.sock:ro \
+        --volume=/sys:/sys:ro \
+        --volume=/var/lib/docker/:/var/lib/docker:ro \
+        --volume=/dev/disk/:/dev/disk:ro \
+        -p {{ cadvisor_port | default(8088) }}:8080 \
+        {{ cadvisor_image | default('ghcr.io/google/cadvisor:v0.61.1') }} \
+        --containerd=/run/containerd/containerd.sock \
+        --containerd-namespace=moby \
+        --docker_only=true \
+        --housekeeping_interval=15s \
+        --disable_metrics=advtcp,cpu_topology,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp
+      ExecStop=/usr/bin/docker stop cadvisor
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: Restart cadvisor
+
+- name: Ensure cAdvisor service is enabled and running
+  ansible.builtin.systemd:
+    name: cadvisor
+    daemon_reload: true
+    enabled: true
+    state: started

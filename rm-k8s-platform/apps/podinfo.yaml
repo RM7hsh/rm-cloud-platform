@@ -1,0 +1,50 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: podinfo
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://git.lab.rm.se/app-dev/podinfo.git
+    targetRevision: main
+    path: charts/podinfo
+    helm:
+      releaseName: podinfo
+      valuesObject:
+        replicaCount: 2
+        image:
+          repository: git.lab.rm.se/app-dev/podinfo
+          tag: latest
+          pullPolicy: Always
+          pullSecrets:
+            - name: regcred
+        ui:
+          message: "RM Cloud DevSecOps Platform — Real Service Pipeline (podinfo)"
+        otel:
+          enabled: true
+          endpoint: "http://otel-collector-opentelemetry-collector.observability.svc.cluster.local:4318"
+          protocol: "http/protobuf"
+          serviceName: "podinfo"
+          sampler: "parentbased_always_on"
+        podAnnotations:
+          prometheus.io/scrape: "true"
+          prometheus.io/port: "9898"
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 300m
+            memory: 256Mi
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: podinfo
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

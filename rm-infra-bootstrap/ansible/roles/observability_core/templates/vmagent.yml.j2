@@ -44,3 +44,20 @@ scrape_configs:
           - "victorialogs:9428"
           - "vmagent:8429"
           - "vmalert:8880"
+
+  - job_name: cadvisor_docker
+    static_configs:
+      - targets:
+          - "{{ obs_ip }}:8088"
+          - "{{ wiki_ip }}:8088"
+          - "{{ nora_ip }}:8088"
+
+  - job_name: monitoring_ops_hosts
+    file_sd_configs:
+      - files:
+          - /etc/vmagent/targets/custom_hosts.json
+
+  - job_name: monitoring_ops_services
+    file_sd_configs:
+      - files:
+          - /etc/vmagent/targets/custom_services.json

@@ -64,7 +64,7 @@ frontend edge_tls_sni
     tcp-request inspect-delay 5s
     tcp-request content accept if { req_ssl_hello_type 1 }
 
-    acl sni_core_vms req_ssl_sni -i {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }} {{ wiki_fqdn }}
+    acl sni_core_vms req_ssl_sni -i {{ openbao_fqdn }} {{ nora_fqdn }} {{ gitea_fqdn }} {{ grafana_fqdn }} {{ victoria_metrics_fqdn }} {{ victoria_logs_fqdn }} alertmanager.{{ lab_domain }} {{ wiki_fqdn }} {{ ca_fqdn }} tempo.{{ lab_domain }}
     use_backend core_tls_termination_be if sni_core_vms
     default_backend k8s_cilium_gateway_be
 
@@ -94,6 +94,11 @@ frontend core_https_fe
     acl host_vlogs   hdr(host),field(1,:) -i {{ victoria_logs_fqdn }}
     acl host_am      hdr(host),field(1,:) -i alertmanager.{{ lab_domain }}
     acl host_wiki    hdr(host),field(1,:) -i {{ wiki_fqdn }}
+    acl host_ca      hdr(host),field(1,:) -i {{ ca_fqdn }}
+    acl host_tempo   hdr(host),field(1,:) -i tempo.{{ lab_domain }}
+
+    # Redirect browser root visits on tempo.lab.rm.se directly into Grafana Tempo Explore UI
+    http-request redirect location "https://{{ grafana_fqdn }}/explore?orgId=1&left=%%5B%%22now-1h%%22%%2C%%22now%%22%%2C%%22tempo%%22%%2C%%7B%%22queryType%%22%%3A%%22search%%22%%7D%%5D" code 302 if host_tempo { path / }
 
     use_backend be_openbao if host_openbao
     use_backend be_nora    if host_nora
@@ -103,6 +108,7 @@ frontend core_https_fe
     use_backend be_vlogs   if host_vlogs
     use_backend be_am      if host_am
     use_backend be_wiki    if host_wiki
+    use_backend be_ca      if host_ca
     # Fallback for HTTP/2 connection coalescing (e.g. auth/argocd/wiki over an open *.lab.rm.se h2 socket)
     default_backend be_k8s_gateway
 
@@ -143,3 +149,7 @@ backend be_am
 backend be_wiki
     mode http
     server wiki-01 {{ wiki_ip }}:8080 check
+
+backend be_ca
+    mode http
+    server wiki-01 {{ wiki_ip }}:8081 check

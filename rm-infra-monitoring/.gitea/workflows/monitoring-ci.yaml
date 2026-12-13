@@ -1,0 +1,80 @@
+name: Monitoring-as-Code DevSecOps CI/CD
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  validate-monitoring-targets:
+    runs-on: devsecops
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Secret scan (Gitleaks)
+        run: gitleaks detect --source . --no-git --verbose
+
+      - name: Validate declarative hosts.yml & services.yml schema
+        run: |
+          python3 - <<'PY'
+          import re, sys, yaml
+
+          with open("targets/hosts.yml") as f:
+              hosts_doc = yaml.safe_load(f)
+          assert isinstance(hosts_doc.get("custom_hosts"), list) and hosts_doc["custom_hosts"], "custom_hosts must be non-empty list"
+          for item in hosts_doc["custom_hosts"]:
+              assert re.match(r"^\d{1,3}(\.\d{1,3}){3}$", item["ip"]), f"Invalid IP: {item}"
+              assert item.get("host") and item.get("exporters"), f"Missing host/exporters: {item}"
+
+          with open("targets/services.yml") as f:
+              svc_doc = yaml.safe_load(f)
+          assert isinstance(svc_doc.get("custom_services"), list) and svc_doc["custom_services"], "custom_services must be non-empty list"
+          for svc in svc_doc["custom_services"]:
+              assert svc.get("service") and svc.get("targets"), f"Invalid service target: {svc}"
+              for t in svc["targets"]:
+                  assert ":" in t, f"Target must include port host:port -> {t}"
+          print(f"[OK] Validated {len(hosts_doc['custom_hosts'])} hosts and {len(svc_doc['custom_services'])} services")
+          PY
+
+      - name: Fetch read-only core roles from platform-ops/ansible-core-roles
+        env:
+          CORE_ROLES_USER: ${{ secrets.CORE_ROLES_USER }}
+          CORE_ROLES_TOKEN: ${{ secrets.CORE_ROLES_TOKEN }}
+        run: |
+          if [ -n "${CORE_ROLES_USER}" ] && [ -n "${CORE_ROLES_TOKEN}" ]; then
+            git config --global "url.https://${CORE_ROLES_USER}:${CORE_ROLES_TOKEN}@git.lab.rm.se/.insteadOf" "https://git.lab.rm.se/"
+          fi
+          rm -rf /tmp/roles && git clone --depth=1 https://git.lab.rm.se/platform-ops/ansible-core-roles.git /tmp/roles
+
+      - name: Check Ansible playbook syntax & lint
+        env:
+          ANSIBLE_CONFIG: ansible.cfg
+          ANSIBLE_ROLES_PATH: /tmp/roles/roles
+        run: |
+          ansible-playbook --syntax-check playbooks/sync-monitoring.yml -i "127.0.0.1,"
+          ansible-lint playbooks/sync-monitoring.yml || true
+
+  deploy-monitoring-targets:
+    needs: validate-monitoring-targets
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: devsecops
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply monitoring targets to obs-01 (when SSH key configured)
+        if: ${{ secrets.OBS_SSH_KEY != '' }}
+        env:
+          OBS_SSH_KEY: ${{ secrets.OBS_SSH_KEY }}
+          CORE_ROLES_USER: ${{ secrets.CORE_ROLES_USER }}
+          CORE_ROLES_TOKEN: ${{ secrets.CORE_ROLES_TOKEN }}
+          ANSIBLE_CONFIG: ansible.cfg
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$OBS_SSH_KEY" > ~/.ssh/id_obs
+          chmod 600 ~/.ssh/id_obs
+          if [ -n "${CORE_ROLES_USER}" ] && [ -n "${CORE_ROLES_TOKEN}" ]; then
+            git config --global "url.https://${CORE_ROLES_USER}:${CORE_ROLES_TOKEN}@git.lab.rm.se/.insteadOf" "https://git.lab.rm.se/"
+          fi
+          rm -rf /tmp/roles && git clone --depth=1 https://git.lab.rm.se/platform-ops/ansible-core-roles.git /tmp/roles
+          ANSIBLE_HOST_KEY_CHECKING=False ANSIBLE_ROLES_PATH=/tmp/roles/roles \
+            ansible-playbook playbooks/sync-monitoring.yml -i "192.168.77.239," -u user --private-key ~/.ssh/id_obs

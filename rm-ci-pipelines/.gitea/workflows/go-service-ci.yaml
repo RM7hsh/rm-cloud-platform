@@ -1,4 +1,4 @@
-name: Reusable Go Microservice CI/CD
+name: Reusable Go Microservice DevSecOps CI/CD
 
 on:
   workflow_call:
@@ -6,6 +6,10 @@ on:
       image_name:
         required: true
         type: string
+      main_pkg:
+        required: false
+        type: string
+        default: "."
       chart_path:
         required: false
         type: string
@@ -19,50 +23,100 @@ on:
         type: string
         default: "git.lab.rm.se"
     secrets:
+      REGISTRY_USER:
+        required: false
+      REGISTRY_TOKEN:
+        required: false
       COSIGN_KEY:
         required: false
       COSIGN_PASSWORD:
         required: false
 
 jobs:
-  unit-and-lint:
-    runs-on: ubuntu-latest
+  security-and-test:
+    name: DevSecOps SAST, Secrets, Vuln & Helm/IaC Gate
+    runs-on: devsecops
     env:
-      GOPROXY: "http://192.168.77.237:4000/proxy/go,direct"
+      GOPROXY: "http://192.168.77.237:4000/proxy/go,https://proxy.golang.org,direct"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
         with:
-          go-version: ${{ inputs.go_version }}
-      - name: Go vet & unit tests (-race)
+          fetch-depth: 0
+
+      - name: Secret Scan (Gitleaks)
+        run: gitleaks detect --source . --verbose --redact
+
+      - name: Go Toolchain Info
+        run: go version
+
+      - name: Go SAST (Gosec)
+        run: gosec -exclude-generated -exclude-dir=pkg/api/grpc/token/v1 -severity high ./...
+
+      - name: Go Dependency CVE Check (Govulncheck)
+        run: govulncheck ./...
+
+      - name: Go Vet & Race Tests
         run: |
           go vet ./...
-          go test -race -coverprofile=coverage.out -v ./...
-      - name: Helm lint (if chart present)
-        if: ${{ inputs.chart_path != '' }}
-        run: helm lint "${{ inputs.chart_path }}"
+          go test -race -coverprofile=coverage.out ./...
 
-  build-scan-push:
-    needs: unit-and-lint
+      - name: Dockerfile Lint (Hadolint)
+        if: ${{ hashFiles('Dockerfile') != '' }}
+        run: hadolint --failure-threshold error Dockerfile
+
+      - name: Helm Chart Lint & Trivy IaC Misconfiguration Gate
+        if: ${{ inputs.chart_path != '' }}
+        run: |
+          helm lint "${{ inputs.chart_path }}"
+          trivy config --exit-code 1 --severity CRITICAL,HIGH "${{ inputs.chart_path }}"
+
+  build-sbom-sign-push:
+    name: Build Rootless OCI (ko), SBOM (Syft), Trivy & Cosign
+    needs: security-and-test
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    runs-on: devsecops
+    env:
+      GOPROXY: "http://192.168.77.237:4000/proxy/go,https://proxy.golang.org,direct"
+      KO_DOCKER_REPO: "${{ inputs.registry }}/${{ inputs.image_name }}"
+      KO_DEFAULTBASEIMAGE: "${{ inputs.registry }}/ci-pipelines/base-static:nonroot"
     steps:
       - uses: actions/checkout@v4
-      - name: Build and push rootless OCI image via Kaniko + NORA cache
+
+      - name: Registry Login (Docker config for ko / crane / trivy / cosign)
+        env:
+          REG_USER: ${{ secrets.REGISTRY_USER || github.actor }}
+          REG_PASS: ${{ secrets.REGISTRY_TOKEN || github.token }}
+        run: |
+          mkdir -p ~/.docker
+          AUTH_B64=$(printf '%s:%s' "${REG_USER}" "${REG_PASS}" | base64 -w0)
+          jq -n --arg reg "${{ inputs.registry }}" --arg auth "${AUTH_B64}" \
+            '{auths: {($reg): {auth: $auth}}}' > ~/.docker/config.json
+
+      - name: Build & Push Rootless Multi-Layer OCI Image (ko)
+        id: build
         run: |
           TAG="${GITHUB_SHA::8}"
-          /kaniko/executor \
-            --context="${PWD}" \
-            --dockerfile="${PWD}/Dockerfile" \
-            --destination="${{ inputs.registry }}/${{ inputs.image_name }}:${TAG}" \
-            --destination="${{ inputs.registry }}/${{ inputs.image_name }}:latest" \
-            --registry-mirror="192.168.77.237:4000" \
-            --cache=true
-      - name: Trivy CRITICAL vulnerability gate
-        run: trivy image --exit-code 1 --severity CRITICAL "${{ inputs.registry }}/${{ inputs.image_name }}:${GITHUB_SHA::8}"
-      - name: Sign OCI image with Cosign (when key provided)
+          IMAGE_REF=$(ko build "${{ inputs.main_pkg }}" \
+            --bare \
+            --platform=linux/amd64 \
+            --tags="${TAG},latest" \
+            --sbom=none)
+          echo "image_ref=${IMAGE_REF}" | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Generate CycloneDX SBOM (Syft)
+        run: |
+          syft "${{ steps.build.outputs.image_ref }}" -o cyclonedx-json=sbom.cdx.json
+          ls -lh sbom.cdx.json
+
+      - name: Container Image CVE Gate (Trivy CRITICAL)
+        run: |
+          trivy image --exit-code 1 --severity CRITICAL --no-progress \
+            "${{ inputs.registry }}/${{ inputs.image_name }}:${GITHUB_SHA::8}"
+
+      - name: Sign OCI Image Digest with Cosign
         if: ${{ secrets.COSIGN_KEY != '' }}
         env:
           COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
-        run: cosign sign --yes --key env://COSIGN_KEY "${{ inputs.registry }}/${{ inputs.image_name }}:${GITHUB_SHA::8}"
+        run: |
+          cosign sign --yes --key env://COSIGN_KEY "${{ steps.build.outputs.image_ref }}"

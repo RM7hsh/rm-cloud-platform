@@ -1,0 +1,108 @@
+---
+# RM Cloud Platform — Zero-Downtime Scale-Out Playbook (Add Worker or Control Plane)
+# Usage:
+#   1. Add new node block in rm-infra-bootstrap/tofu/02-k8s-cluster/variables.tf (var.k8s_nodes)
+#   2. Apply VM provisioning:  tofu -chdir=rm-infra-bootstrap/tofu/02-k8s-cluster apply
+#   3. Run this playbook:      ansible-playbook rm-infra-bootstrap/ansible/playbooks/02b-scale-add-node.yml
+
+- name: Bootstrap OS & Kubernetes packages on all K8s nodes (idempotent)
+  hosts: k8s_cluster
+  become: true
+  roles:
+    - common
+    - k8s_nodes
+
+- name: Generate fresh kubeadm join tokens from primary control plane
+  hosts: k8s-cp-01.lab.rm.se
+  become: true
+  tasks:
+    - name: Upload control plane certs (only needed when adding control-plane nodes)
+      ansible.builtin.command:
+        cmd: kubeadm init phase upload-certs --upload-certs
+      register: scale_upload_certs
+      changed_when: false
+
+    - name: Print fresh kubeadm worker join command
+      ansible.builtin.command:
+        cmd: kubeadm token create --print-join-command
+      register: scale_join_cmd
+      changed_when: false
+
+    - name: Expose join facts
+      ansible.builtin.set_fact:
+        k8s_worker_join_cmd: "{{ scale_join_cmd.stdout | trim }}"
+        k8s_cp_join_cmd: "{{ scale_join_cmd.stdout | trim }} --control-plane --certificate-key {{ scale_upload_certs.stdout_lines[-1] | trim }}"
+
+- name: Join any unjoined Control Plane nodes
+  hosts: k8s_control_plane:!k8s-cp-01.lab.rm.se
+  become: true
+  serial: 1
+  tasks:
+    - name: Check kubelet.conf
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: cp_joined
+
+    - name: Join additional control plane node
+      ansible.builtin.command:
+        cmd: "{{ hostvars['k8s-cp-01.lab.rm.se']['k8s_cp_join_cmd'] }}"
+      when: not cp_joined.stat.exists
+      changed_when: true
+
+- name: Join any unjoined Worker nodes
+  hosts: k8s_workers
+  become: true
+  tasks:
+    - name: Check kubelet.conf
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: w_joined
+
+    - name: Join additional worker node
+      ansible.builtin.command:
+        cmd: "{{ hostvars['k8s-cp-01.lab.rm.se']['k8s_worker_join_cmd'] }}"
+      when: not w_joined.stat.exists
+      changed_when: true
+
+- name: Refresh CoreDNS, HAProxy API upstream, and Observability vmagent targets
+  hosts: core_infra:edge_lb:observability
+  become: true
+  tasks:
+    - name: Render CoreDNS lab.hosts
+      when: inventory_hostname in groups['core_infra']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/coredns/templates/lab.hosts.j2"
+        dest: /etc/coredns/lab.hosts
+        mode: "0644"
+      notify: Restart coredns
+
+    - name: Render HAProxy config (auto-includes all k8s_control_plane hosts)
+      when: inventory_hostname in groups['edge_lb']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/haproxy_keepalived/templates/haproxy.cfg.j2"
+        dest: /etc/haproxy/haproxy.cfg
+        mode: "0644"
+        validate: "haproxy -c -f %s"
+      notify: Reload haproxy
+
+    - name: Render vmagent scrape config (auto-includes all cluster hosts)
+      when: inventory_hostname in groups['observability']
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../roles/observability_core/templates/vmagent.yml.j2"
+        dest: /opt/observability/vmagent.yml
+        mode: "0644"
+      notify: Restart vmagent
+
+  handlers:
+    - name: Restart coredns
+      ansible.builtin.systemd:
+        name: coredns
+        state: restarted
+    - name: Reload haproxy
+      ansible.builtin.systemd:
+        name: haproxy
+        state: reloaded
+    - name: Restart vmagent
+      ansible.builtin.command:
+        cmd: docker compose -f /opt/observability/docker-compose.yml restart vmagent
+      changed_when: true

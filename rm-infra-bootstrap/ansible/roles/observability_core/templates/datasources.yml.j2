@@ -23,7 +23,17 @@ datasources:
     url: https://tempo.lab.rm.se
     jsonData:
       tlsSkipVerify: true
+      nodeGraph:
+        enabled: true
+      serviceMap:
+        datasourceUid: victoriametrics
       tracesToLogsV2:
         datasourceUid: victorialogs
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: false
+        filterBySpanID: false
+        customQuery: true
+        query: "$${__trace.traceId}"
       tracesToMetrics:
         datasourceUid: victoriametrics

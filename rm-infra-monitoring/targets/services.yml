@@ -1,0 +1,28 @@
+---
+# Декларативный реестр внешних VM и HTTP/Prometheus сервисов для vmagent (file_sd).
+# Примечание: внутренние Kubernetes-сервисы (*.svc.cluster.local) опрашиваются
+# внутри кластера через VMServiceScrape (см. rm-k8s-platform/platform/podinfo/vmscrape.yaml).
+# Сюда добавляются внешние ВМ, экспортеры и HTTP endpoints, доступные с obs-01.
+#
+# Чтобы добавить новый сервис в мониторинг, вставьте 6 строк и откройте PR:
+#   - service: my-new-exporter
+#     namespace: core-vm
+#     env: prod
+#     metrics_path: /metrics
+#     targets:
+#       - "192.168.77.240:9100"
+
+custom_services:
+  - service: ca-portal
+    namespace: core-vm
+    env: prod
+    metrics_path: /
+    targets:
+      - "192.168.77.240:8081"
+
+  - service: gitea-app-metrics
+    namespace: core-vm
+    env: prod
+    metrics_path: /metrics
+    targets:
+      - "192.168.77.238:3000"

@@ -53,3 +53,13 @@ services:
       - /opt/wiki/config:/config
       - /opt/wiki/custom-cont-init.d:/custom-cont-init.d:ro
       - /usr/local/share/ca-certificates/rm-cloud-root-ca.crt:/rm-cloud-root-ca.crt:ro
+
+  ca-portal:
+    image: nginx:1.27-alpine
+    container_name: ca-portal
+    restart: unless-stopped
+    ports:
+      - "8081:80"
+    volumes:
+      - /opt/wiki/ca-portal:/usr/share/nginx/html:ro
+    mem_limit: 64m

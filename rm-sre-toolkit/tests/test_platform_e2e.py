@@ -82,6 +82,12 @@ class PlatformE2ETests(unittest.TestCase):
             ("vm.lab.rm.se", "/health", (200,)),
             ("vlogs.lab.rm.se", "/health", (200,)),
             ("tempo.lab.rm.se", "/ready", (200,)),
+            ("tempo.lab.rm.se", "/", (200, 302)),
+            ("ca.lab.rm.se", "/", (200,)),
+            ("ca.lab.rm.se", "/rm-cloud-root-ca.crt", (200,)),
+            ("ca.lab.rm.se", "/rm-cloud-root-ca.cer", (200,)),
+            ("ca.lab.rm.se", "/install-linux.sh", (200,)),
+            ("podinfo.lab.rm.se", "/api/info", (200,)),
             ("hubble.lab.rm.se", "/", (200,)),
             ("vault.lab.rm.se", "/v1/sys/health", (200,)),
             ("nora.lab.rm.se", "/", (200, 303)),
@@ -113,10 +119,21 @@ class PlatformE2ETests(unittest.TestCase):
     def test_04_observability_dashboards_and_targets(self):
         _, _, body = req("https://grafana.lab.rm.se/api/search?type=dash-db", headers=basic_auth("admin", CREDS["GRAFANA_ADMIN_PASSWORD"]))
         uids = {d["uid"] for d in json.loads(body)}
-        for required in ("rm-cloud-overview", "rm-cloud-memory", "rm-cloud-haproxy"):
+        for required in ("rm-cloud-overview", "rm-cloud-memory", "rm-cloud-haproxy", "rm-cloud-cadvisor"):
             self.assertIn(required, uids, f"Missing dashboard {required}")
         _, _, down_check = req("http://192.168.77.239:8429/targets")
         self.assertNotIn("state=down", down_check, "Found DOWN target in vmagent")
+        for promql in (
+            'count(container_memory_rss{name!="",pod=""})',
+            'count(container_memory_working_set_bytes{container!="",container!="POD"})',
+            'count(kube_pod_status_phase{phase="Running"}==1)',
+        ):
+            qurl = "http://192.168.77.239:8428/api/v1/query?query=" + urllib.parse.quote(promql)
+            _, _, res = req(qurl)
+            val = float(json.loads(res)["data"]["result"][0]["value"][1])
+            self.assertGreater(val, 0, f"Empty metric for {promql}")
+        _, _, tempo_search = req("https://tempo.lab.rm.se/api/search?tags=" + urllib.parse.quote("service.name=podinfo") + "&limit=5")
+        self.assertGreater(len(json.loads(tempo_search).get("traces", [])), 0, "Expected podinfo traces in Tempo")
 
     def test_05_rbac_tiers_across_keycloak_gitea_argocd(self):
         # 1. Keycloak groups claim verification
@@ -140,6 +157,17 @@ class PlatformE2ETests(unittest.TestCase):
         _, _, bp = req("https://git.lab.rm.se/api/v1/repos/app-dev/rm-telemetry-service/branch_protections", headers=basic_auth(GITEA["GITEA_USER"], GITEA["GITEA_PASSWORD"]))
         prot = json.loads(bp)
         self.assertTrue(len(prot) >= 1 and not prot[0]["enable_push"], "app-dev main branch must block direct push")
+
+        # 2b. Granular corporate RBAC: monitoring-ops (rm-dev write, rm-jr read), ansible-core-roles (rm-dev read-only)
+        _, _, mon_dev = req("https://git.lab.rm.se/api/v1/repos/monitoring-ops/infra-monitoring", headers=basic_auth(CREDS["RM_DEV_USER"], CREDS["RM_DEV_PASSWORD"]))
+        self.assertTrue(json.loads(mon_dev)["permissions"]["push"])
+        _, _, core_dev = req("https://git.lab.rm.se/api/v1/repos/platform-ops/ansible-core-roles", headers=basic_auth(CREDS["RM_DEV_USER"], CREDS["RM_DEV_PASSWORD"]))
+        self.assertTrue(json.loads(core_dev)["permissions"]["pull"])
+        self.assertFalse(json.loads(core_dev)["permissions"]["push"])
+        st_hidden, _, _ = req("https://git.lab.rm.se/api/v1/repos/platform-ops/rm-infra-bootstrap", headers=basic_auth(CREDS["RM_DEV_USER"], CREDS["RM_DEV_PASSWORD"]), allow_codes=(404,))
+        self.assertEqual(st_hidden, 404)
+        _, _, mon_jr = req("https://git.lab.rm.se/api/v1/repos/monitoring-ops/infra-monitoring", headers=basic_auth(CREDS["RM_JR_USER"], CREDS["RM_JR_PASSWORD"]))
+        self.assertFalse(json.loads(mon_jr)["permissions"]["push"])
 
         # 3. ArgoCD OIDC RBAC: rm-eng can get apps; verify OIDC browser flow works for rm-dev & rm-jr & rm7
         for user, pw in [

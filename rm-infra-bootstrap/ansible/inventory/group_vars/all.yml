@@ -24,6 +24,8 @@ argocd_fqdn: "argocd.lab.rm.se"
 keycloak_fqdn: "auth.lab.rm.se"
 hubble_fqdn: "hubble.lab.rm.se"
 wiki_fqdn: "wiki.lab.rm.se"
+ca_fqdn: "ca.lab.rm.se"
+podinfo_fqdn: "podinfo.lab.rm.se"
 s3_fqdn: "s3.lab.rm.se"
 
 # Pinned Software Versions (Nov 2026)
